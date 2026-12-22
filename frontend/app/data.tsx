@@ -1,4 +1,4 @@
-import { capitalize, daysSince, dollars, type Records } from "./api";
+import { capitalize, daysSince, dollars, timeAgo, type Records } from "./api";
 import Status from "./status";
 
 /** The stored orders and emails, to check the agent's decisions against. */
@@ -8,7 +8,7 @@ export default function Data({ records: { orders, emails } }: { records: Records
       <section className="panel">
         <div className="scroll">
           <h2>Orders</h2>
-          <p className="muted">Sample data, read straight from the database.</p>
+          <p className="muted">The store database. Orders are sample data; the emails below are real.</p>
           <table>
             <thead>
               <tr>
@@ -37,11 +37,11 @@ export default function Data({ records: { orders, emails } }: { records: Records
         <div className="scroll">
           <h2>Emails</h2>
           <table>
-            <thead><tr><th>ID</th><th>From</th><th>Subject</th><th>Message</th></tr></thead>
+            <thead><tr><th>When</th><th>From</th><th>Subject</th><th>Message</th></tr></thead>
             <tbody>
               {emails.map((e) => (
                 <tr key={e.id}>
-                  <td className="num">{e.id}</td>
+                  <td className="num">{timeAgo(e.received_at)}</td>
                   <td className="muted">{e.from_email}</td>
                   <td>{e.subject}</td>
                   <td className="message">{e.body}</td>

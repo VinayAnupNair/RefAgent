@@ -81,7 +81,7 @@ export default function Rules({ stored, form, onEdit, dirty, orders, busy, save 
               <p>
                 Every refund up to {dollars(stored.max_refund_cents)} will be approved, and its reply sent, before you
                 see it. The agent can be wrong, or be misled by what a customer writes. Your rejection limit and
-                delivery window still apply. This is a demo, so refunds and replies are simulated.
+                delivery window still apply. Replies are real emails; refunds are simulated.
               </p>
               <div className="actions">
                 <button className="danger" disabled={busy} onClick={() => setAutonomy(true)}>Turn on full autonomy</button>

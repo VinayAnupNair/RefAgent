@@ -41,8 +41,11 @@ def check_refund(order, amount_cents: int, limits):
 
 
 def can_auto_approve(amount_cents: int, limits) -> bool:
-    """Full autonomy skips the human, not the rules: check_refund still applies."""
-    return bool(limits["full_autonomy"]) or amount_cents <= limits["auto_approve_cents"]
+    """Small refunds need no human; replies without a refund (0 cents) do.
+
+    Full autonomy skips the human for both, but not the rules: check_refund still applies.
+    """
+    return bool(limits["full_autonomy"]) or 0 < amount_cents <= limits["auto_approve_cents"]
 
 
 def get_customer_order(conn, order_id: str, customer_email: str):
@@ -53,17 +56,3 @@ def get_customer_order(conn, order_id: str, customer_email: str):
     if order is None:
         raise RuleError("No order with that ID belongs to this customer")
     return order
-
-
-def apply_refund(conn, proposal_id: int, approved_by: str):
-    """Simulate the refund and the reply. This is the only code that marks an order refunded.
-
-    Call check_refund first, in the same transaction. approved_by is 'auto' or 'human'.
-    """
-    conn.execute(
-        "UPDATE proposals SET status = 'approved', approved_by = ?, approved_at = CURRENT_TIMESTAMP "
-        "WHERE id = ?", (approved_by, proposal_id))
-    conn.execute(
-        "UPDATE orders SET status = 'refunded', refunded_cents = p.refund_cents "
-        "FROM (SELECT order_id, refund_cents FROM proposals WHERE id = ?) AS p "
-        "WHERE orders.id = p.order_id", (proposal_id,))

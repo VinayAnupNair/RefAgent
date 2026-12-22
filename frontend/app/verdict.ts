@@ -27,7 +27,7 @@ const resultOf = (call?: ToolCall) => call?.result as Result | undefined;
 export function getVerdict({ email, run, proposal, order }: EmailState, calls: ToolCall[]): Verdict {
   const empty = { details: [], next: null };
   if (!run) return { ...empty, title: "Not reviewed yet", reason: "The agent hasn't looked at this email." };
-  if (run.status === "queued") return { ...empty, title: "Waiting in the queue", reason: "The agent will start on it soon." };
+  if (run.status === "queued") return { ...empty, title: "Waiting in the queue", reason: "The agent hasn't started on it yet." };
   if (run.status === "running") return { ...empty, title: "Review in progress", reason: "The agent is working on this email." };
 
   const note = run.summary ?? "";
@@ -45,6 +45,17 @@ export function getVerdict({ email, run, proposal, order }: EmailState, calls: T
     });
   }
 
+  const next = proposal?.status === "pending" ? "Approve to send the reply below by email."
+    : proposal?.reply_status === "failed" ? `The reply wasn't sent. ${proposal.reply_error}.`
+    : proposal?.reply_status === "sending" ? "The reply is being sent."
+    : "Nothing left to do. The reply was sent in the same Gmail thread.";
+
+  if (proposal && proposal.refund_cents === 0) {
+    const title = proposal.status === "pending" ? "Reply proposed" : proposal.reply_status === "sent" ? "Reply sent" : "Reply approved";
+    return { title, reason: "No refund, only a reply to the customer.",
+      details: [...details, { label: "Why", value: proposal.reason }], next };
+  }
+
   if (proposal) {
     const amount = dollars(proposal.refund_cents);
     const share = proposal.refund_cents === order?.price_cents ? "Full price paid" : `Part of the ${dollars(order?.price_cents ?? 0)} paid`;
@@ -60,8 +71,8 @@ export function getVerdict({ email, run, proposal, order }: EmailState, calls: T
       reason: `${share}, ${how}.`,
       details,
       next: pending
-        ? "Approve to refund the customer and send the reply below. Both are simulated."
-        : "Nothing left to do. Simulated: no money moved and no email was sent.",
+        ? "Approve to record the refund and email the reply below. The refund itself is simulated."
+        : next,
     };
   }
 

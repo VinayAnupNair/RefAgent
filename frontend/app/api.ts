@@ -1,4 +1,4 @@
-const API = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000";
+export const API = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000";
 
 export type Limits = {
   auto_approve_cents: number;
@@ -14,11 +14,20 @@ export type Order = {
   price_cents: number; delivered_on: string; status: string; refunded_cents: number;
 };
 
-export type Email = { id: number; from_email: string; subject: string; body: string };
+export type Message = {
+  id: number; direction: "in" | "out"; from_name: string; from_email: string; body: string; received_at: string;
+};
+
+export type Email = Message & { subject: string };
+
+export type GmailStatus = {
+  connected: boolean; problem: string | null; support_email: string; can_connect: boolean;
+};
 
 /** An email with its latest run and proposal, from GET /emails. */
 export type EmailState = {
   email: Email;
+  thread: Message[]; // the conversation's other messages, oldest first
   run: (Limits & { id: number; status: RunStatus; summary: string | null }) | null;
   proposal: {
     id: number;
@@ -27,6 +36,8 @@ export type EmailState = {
     reason: string;
     status: "pending" | "approved";
     approved_by: "auto" | "human" | null;
+    reply_status: "sending" | "sent" | "failed" | null;
+    reply_error: string | null;
   } | null;
   order: Order | null;
 };
@@ -55,6 +66,15 @@ export const shortDate = (date: string) =>
 
 export const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 
+/** "12s ago" from a UTC "YYYY-MM-DD HH:MM:SS" timestamp. */
+export function timeAgo(utc: string) {
+  const seconds = Math.max(0, Math.round((Date.now() - Date.parse(utc.replace(" ", "T") + "Z")) / 1000));
+  if (seconds < 60) return `${seconds}s ago`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
+  if (seconds < 86_400) return `${Math.floor(seconds / 3600)}h ago`;
+  return `${Math.floor(seconds / 86_400)}d ago`;
+}
+
 /** Whole days since a YYYY-MM-DD date, by the local calendar. */
 export function daysSince(date: string) {
   const [year, month, day] = date.split("-").map(Number);
@@ -73,6 +93,8 @@ export const isOpen = ({ run }: EmailState) => run?.status === "queued" || run?.
 /** Label and dot colour for an email's place in the queue. */
 export function progress({ run, proposal }: EmailState): [label: string, tone: string] {
   if (proposal?.status === "pending") return ["Needs approval", "amber"];
+  if (proposal?.reply_status === "failed") return ["Reply not sent", "red"];
+  if (proposal?.refund_cents === 0) return ["Replied", "green"];
   if (proposal) return [proposal.approved_by === "auto" ? "Auto-refunded" : "Refunded by you", "green"];
   switch (run?.status) {
     case "queued": return ["Queued", "gray"];

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import {
-  capitalize, describeRules, dollars, isOpen, progress, shortDate, type EmailState, type Records,
+  capitalize, describeRules, dollars, isOpen, progress, shortDate, timeAgo, type EmailState, type Records,
 } from "./api";
 import Prose from "./prose";
 import Status from "./status";
@@ -10,7 +10,7 @@ import { getVerdict } from "./verdict";
 type Props = {
   items: EmailState[];
   records: Records;
-  selectedId: number;
+  selectedId: number | null;
   onSelect: (id: number) => void;
   busy: boolean;
   canRun: boolean;
@@ -33,10 +33,12 @@ export default function Queue({ items, records, selectedId, onSelect, busy, canR
                 <button aria-pressed={i === item} onClick={() => onSelect(i.email.id)}>
                   <span className="line">
                     <strong>{i.email.subject}</strong>
-                    {i.proposal && <span className="num muted">{dollars(i.proposal.refund_cents)}</span>}
+                    <span className="num muted">
+                      {i.proposal && i.proposal.refund_cents > 0 ? dollars(i.proposal.refund_cents) : timeAgo(i.email.received_at)}
+                    </span>
                   </span>
                   <span className="line muted">
-                    <span>{i.email.from_email}</span>
+                    <span>{i.email.from_name || i.email.from_email}</span>
                     <Status label={label} tone={tone} />
                   </span>
                 </button>
@@ -51,15 +53,18 @@ export default function Queue({ items, records, selectedId, onSelect, busy, canR
   );
 }
 
-function Message({ item: { email }, records }: { item: EmailState; records: Records }) {
+function Message({ item: { email, thread }, records }: { item: EmailState; records: Records }) {
   const orders = records.orders.filter((o) => o.customer_email === email.from_email);
-  const name = orders[0]?.customer_name;
+  const earlier = thread.filter((m) => m.id < email.id);
+  const later = thread.filter((m) => m.id > email.id);
   return (
     <section className="panel" aria-label="Email">
       <div className="scroll">
         <h2 className="subject">{email.subject}</h2>
-        <p className="muted small">{name && `${name} · `}{email.from_email}</p>
+        <p className="muted small">{email.from_name && `${email.from_name} · `}{email.from_email} · {timeAgo(email.received_at)}</p>
+        <Thread title="Earlier in this conversation" messages={earlier} />
         <p className="letter">{email.body}</p>
+        <Thread title="Later in this conversation" messages={later} />
         <h3>This customer&apos;s orders</h3>
         {orders.length === 0 && <p className="muted">No orders belong to this address.</p>}
         {orders.map((o) => (
@@ -74,6 +79,21 @@ function Message({ item: { email }, records }: { item: EmailState; records: Reco
         ))}
       </div>
     </section>
+  );
+}
+
+function Thread({ title, messages }: { title: string; messages: EmailState["thread"] }) {
+  if (messages.length === 0) return null;
+  return (
+    <>
+      <h3>{title}</h3>
+      {messages.map((m) => (
+        <details className="earlier" key={m.id}>
+          <summary>{m.direction === "out" ? "Support Team" : m.from_name || m.from_email} <span className="muted">· {timeAgo(m.received_at)}</span></summary>
+          <p className="letter">{m.body}</p>
+        </details>
+      ))}
+    </>
   );
 }
 
@@ -127,11 +147,16 @@ function Decision({ item, records, busy, canRun, act }: Omit<Props, "items" | "s
       {proposal?.status === "pending" && (
         <footer>
           <button className="primary" disabled={busy} onClick={() => act(`/proposals/${proposal.id}/approve`, "POST")}>
-            Approve refund {dollars(proposal.refund_cents)}
+            {proposal.refund_cents > 0 ? `Approve refund ${dollars(proposal.refund_cents)}` : "Approve reply"}
           </button>
           {/* The backend has no edit or reject endpoint yet. */}
           <button className="ghost-button" disabled title="Not available yet">Edit</button>
           <button className="ghost-button" disabled title="Not available yet">Reject</button>
+        </footer>
+      )}
+      {proposal?.reply_status === "failed" && (
+        <footer>
+          <button disabled={busy} onClick={() => act(`/proposals/${proposal.id}/resend`, "POST")}>Send reply again</button>
         </footer>
       )}
       {!proposal && !isOpen(item) && (

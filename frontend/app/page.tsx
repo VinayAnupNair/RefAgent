@@ -1,34 +1,40 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Activity as ActivityIcon, Database, Inbox, Moon, SlidersHorizontal, Sun } from "lucide-react";
+import { Activity as ActivityIcon, Database, Inbox, Moon, Play, SlidersHorizontal, Square, Sun } from "lucide-react";
 import Activity from "./activity";
-import { dollars, isOpen, request, shortDollars, type EmailState, type Limits, type Records } from "./api";
+import { API, dollars, isOpen, request, shortDollars, type EmailState, type GmailStatus, type Limits, type Records } from "./api";
 import Data from "./data";
 import Queue from "./queue";
 import Rules, { toForm, type RulesForm } from "./rules";
 
-const POLL_MS = 1500;
+const POLL_MS = 5000;
+const BUSY_POLL_MS = 1500; // while the agent is working
 const VIEWS = ["Queue", "Activity", "Data", "Rules"] as const;
 type View = (typeof VIEWS)[number];
 const ICONS = { Queue: Inbox, Activity: ActivityIcon, Data: Database, Rules: SlidersHorizontal };
 
 const isTodo = ({ run }: EmailState) => !run || run.status === "failed";
 const isPending = ({ proposal }: EmailState) => proposal?.status === "pending";
-const isRefunded = ({ proposal }: EmailState) => proposal?.status === "approved";
+const isRefunded = ({ proposal }: EmailState) =>
+  proposal?.status === "approved" && proposal.refund_cents > 0;
 
 const FILTERS: { key: string; label: string; test: (item: EmailState) => boolean }[] = [
   { key: "all", label: "All", test: () => true },
   { key: "pending", label: "Needs approval", test: isPending },
   { key: "refunded", label: "Refunded", test: isRefunded },
-  { key: "none", label: "No refund", test: ({ run, proposal }) => !proposal && run?.status === "completed" },
+  { key: "none", label: "No refund", test: ({ run, proposal }) =>
+    proposal ? proposal.status === "approved" && proposal.refund_cents === 0 : run?.status === "completed" },
 ];
 
-type Loaded = { items: EmailState[]; records: Records };
+type Loaded = { items: EmailState[]; records: Records; gmail: GmailStatus; running: boolean };
 
 async function fetchAll(): Promise<Loaded> {
-  const [items, records] = await Promise.all([request<EmailState[]>("/emails"), request<Records>("/records")]);
-  return { items, records };
+  const [items, records, gmail, agent] = await Promise.all([
+    request<EmailState[]>("/emails"), request<Records>("/records"), request<GmailStatus>("/gmail"),
+    request<{ running: boolean }>("/agent"),
+  ]);
+  return { items, records, gmail, running: agent.running };
 }
 
 export default function Home() {
@@ -37,7 +43,7 @@ export default function Home() {
   const [form, setForm] = useState<RulesForm | null>(null);
   const [view, setView] = useState<View>("Queue");
   const [filter, setFilter] = useState("all");
-  const [selectedId, setSelectedId] = useState(1);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -65,8 +71,8 @@ export default function Home() {
     load();
   }, [load]);
 
-  const act = (path: string, method: string) => perform(async () => {
-    await request(path, method);
+  const act = (path: string, method: string, body?: unknown) => perform(async () => {
+    await request(path, method, body);
     setData(await fetchAll());
   });
 
@@ -76,11 +82,13 @@ export default function Home() {
     if (resetForm) setForm(toForm(saved));
   });
 
-  // Follow the queue while it's moving. Paused during an action, so an older poll
-  // can't overwrite its result.
+  // Watch for new mail and progress. Paused during an action, so an older poll can't
+  // overwrite its result.
   const active = data?.items.some(isOpen) ?? false;
+  const loaded = data !== null;
   useEffect(() => {
-    if (!active || busy) return;
+    if (!loaded || busy) return;
+    const wait = active ? BUSY_POLL_MS : POLL_MS;
     let current = true;
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
@@ -93,18 +101,18 @@ export default function Home() {
       } catch (e) {
         if (current) setError((e as Error).message);
       }
-      if (current) timer = setTimeout(poll, POLL_MS);
+      if (current) timer = setTimeout(poll, wait);
     }
-    timer = setTimeout(poll, POLL_MS);
+    timer = setTimeout(poll, wait);
     return () => {
       current = false;
       clearTimeout(timer);
     };
-  }, [active, busy]);
+  }, [loaded, active, busy]);
 
   if (!data || !limits || !form) return <Skeleton error={error} busy={busy} retry={load} />;
 
-  const { items, records } = data;
+  const { items, records, gmail, running } = data;
   const saved = toForm(limits);
   const dirty = form.auto !== saved.auto || form.max !== saved.max || form.days !== saved.days;
   const shown = items.filter(FILTERS.find((f) => f.key === filter)!.test);
@@ -153,21 +161,38 @@ export default function Home() {
         </div>
         <div className="actions">
           {refunded > 0 && <span className="muted num">{dollars(refunded)} refunded</span>}
-          {queued > 0 && (
-            <button className="danger-outline" disabled={busy} onClick={() => act("/queue", "DELETE")}>
-              Stop queue ({queued} waiting)
-            </button>
-          )}
+          <span className="status" role="status">
+            <i className={`dot ${running ? "green" : "gray"}`} />
+            {running ? "Agent running" : `Agent stopped${queued > 0 ? `, ${queued} waiting` : ""}`}
+          </span>
           {todo > 0 && (dirty
             ? <button onClick={() => setView("Rules")}>Save rules to run</button>
-            : <button className="primary" disabled={busy} onClick={() => act("/queue", "POST")}>Run all ({todo})</button>
+            : <button disabled={busy} onClick={() => act("/queue", "POST")}>Run all ({todo})</button>
           )}
+          <button className={running ? "" : "primary"} disabled={busy}
+            onClick={() => act("/agent", "PUT", { running: !running })}>
+            {running ? <Square size={12} aria-hidden /> : <Play size={12} aria-hidden />}
+            {running ? "Stop agent" : "Start agent"}
+          </button>
         </div>
       </header>
 
       <main>
         {error && <p className="error banner" role="alert">{error}</p>}
-        {view === "Queue" && (
+        {!gmail.connected && (
+          <div className="banner" role="alert">
+            <span><i className="dot red" /><strong>Gmail disconnected.</strong> {gmail.problem}</span>
+            {gmail.can_connect && <a className="button" href={`${API}/gmail/connect`}>Connect Gmail</a>}
+          </div>
+        )}
+        {view === "Queue" && items.length === 0 && (
+          <div className="panel empty">
+            {gmail.connected
+              ? `Send an email with "RefAgent" in the subject to ${gmail.support_email} to see the agent work.`
+              : "Connect Gmail to start receiving customer emails."}
+          </div>
+        )}
+        {view === "Queue" && items.length > 0 && (
           <Queue items={shown} records={records} selectedId={selectedId} onSelect={setSelectedId}
             busy={busy} canRun={!dirty} act={act} />
         )}

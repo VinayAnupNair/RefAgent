@@ -1,4 +1,4 @@
-"""HTTP API: refund settings, the queue, approvals and the records behind them."""
+"""HTTP API: Gmail sign-in, refund settings, the queue, approvals and the records behind them."""
 import json
 import os
 import sqlite3
@@ -6,22 +6,29 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
+import gmail
+import inbox
 import worker
+from actions import execute_action, retry_reply
 from db import connect, init_db
-from policy import RuleError, apply_refund, check_refund, get_customer_order
+from policy import RuleError
 
 load_dotenv(Path(__file__).parent.parent / ".env")
+DASHBOARD_URL = "http://localhost:3000"
 
 
 @asynccontextmanager
 async def lifespan(app):
     init_db()
     worker.start()
+    inbox.start()
     yield
+    inbox.stop()
     worker.stop()
 
 
@@ -29,7 +36,7 @@ app = FastAPI(lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
-    allow_methods=["GET", "POST", "PUT", "DELETE"],
+    allow_methods=["GET", "POST", "PUT"],
 )
 
 
@@ -68,7 +75,7 @@ def read_records():
         orders, emails, runs, calls = (
             [dict(row) for row in conn.execute(query)] for query in (
                 "SELECT * FROM orders ORDER BY id",
-                "SELECT * FROM emails ORDER BY id",
+                "SELECT * FROM emails WHERE skipped_reason IS NULL ORDER BY id DESC",
                 "SELECT * FROM runs ORDER BY id DESC",
                 "SELECT * FROM tool_calls ORDER BY id",
             )
@@ -89,7 +96,7 @@ def get_email(conn, email_id):
 
 
 def email_state(conn, email_id):
-    """Everything the page shows: the email, its latest run, the proposal and its order."""
+    """Everything the page shows: the email, its thread, latest run, proposal and order."""
     email = get_email(conn, email_id)
     run = conn.execute(
         "SELECT * FROM runs WHERE email_id = ? ORDER BY id DESC LIMIT 1", (email_id,)
@@ -100,14 +107,18 @@ def email_state(conn, email_id):
     order = proposal and conn.execute(
         "SELECT * FROM orders WHERE id = ?", (proposal["order_id"],)
     ).fetchone()
-    return {"email": email, "run": run and dict(run),
+    thread = conn.execute(
+        "SELECT id, direction, from_name, from_email, body, received_at FROM emails "
+        "WHERE conversation_id = ? AND id != ? AND skipped_reason IS NULL ORDER BY id", (email["conversation_id"], email_id)).fetchall()
+    return {"email": email, "thread": [dict(m) for m in thread], "run": run and dict(run),
             "proposal": proposal and dict(proposal), "order": order and dict(order)}
 
 
 @app.get("/emails")
 def list_emails():
     with connect() as conn:
-        ids = [row["id"] for row in conn.execute("SELECT id FROM emails ORDER BY id")]
+        ids = [row["id"] for row in conn.execute(
+            "SELECT id FROM emails WHERE direction = 'in' AND skipped_reason IS NULL ORDER BY id DESC")]
         return [email_state(conn, email_id) for email_id in ids]
 
 
@@ -122,7 +133,9 @@ def queue_email(email_id: int):
     require_api_key()
     try:
         with connect() as conn:
-            get_email(conn, email_id)
+            email = get_email(conn, email_id)
+            if email["direction"] == "out" or email["skipped_reason"]:
+                raise HTTPException(409, "The agent doesn't answer this kind of email")
             if conn.execute("SELECT 1 FROM proposals WHERE email_id = ?", (email_id,)).fetchone():
                 raise HTTPException(409, "This email already has a proposal")
             run_id = conn.execute(
@@ -140,7 +153,7 @@ def queue_all():
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         ids = [row["id"] for row in conn.execute(
-            "SELECT id FROM emails WHERE NOT EXISTS (SELECT 1 FROM runs WHERE email_id = emails.id "
+            "SELECT id FROM emails WHERE direction = 'in' AND skipped_reason IS NULL AND NOT EXISTS (SELECT 1 FROM runs WHERE email_id = emails.id "
             "AND status IN ('queued', 'running', 'completed')) ORDER BY id")]
         run_ids = [conn.execute(
             "INSERT INTO runs (email_id, status) VALUES (?, 'queued')", (i,)).lastrowid for i in ids]
@@ -148,34 +161,72 @@ def queue_all():
     return list_emails()
 
 
-@app.delete("/queue")
-def stop_queue():
-    """Remove emails still waiting. Runs already in progress finish."""
-    with connect() as conn:
-        conn.execute("DELETE FROM runs WHERE status = 'queued'")
+class AgentSwitch(BaseModel):
+    running: bool
+
+
+@app.get("/agent")
+def read_agent() -> AgentSwitch:
+    return AgentSwitch(running=worker.is_running())
+
+
+@app.put("/agent")
+def switch_agent(agent: AgentSwitch) -> AgentSwitch:
+    """Start or stop the agent. Mail keeps arriving while it's stopped, and waits."""
+    if agent.running:
+        require_api_key()
+    worker.switch(agent.running)
+    return agent
+
+
+def carry_out(action, *args):
+    """Run an action and turn its refusals into HTTP errors."""
+    try:
+        action(*args)
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except RuleError as e:
+        raise HTTPException(409, str(e))
+    except gmail.GmailError as e:
+        raise HTTPException(503, f"Nothing was sent or refunded. {e}")
     return list_emails()
 
 
 @app.post("/proposals/{proposal_id}/approve")
 def approve(proposal_id: int):
-    """A person approves a pending proposal. The refund and reply are simulated."""
-    with connect() as conn:
-        # Take the write lock first, so two clicks can't both see 'pending'.
-        conn.execute("BEGIN IMMEDIATE")
-        proposal = conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
-        if proposal is None:
-            raise HTTPException(404, "Proposal not found")
-        if proposal["status"] != "pending":
-            raise HTTPException(409, f"Proposal is already {proposal['status']}")
+    """A person approves a pending proposal: refund (simulated) and send the reply."""
+    return carry_out(execute_action, proposal_id, "human")
 
-        # Check the run's rules again: the order may have changed since the proposal.
-        limits = conn.execute("SELECT * FROM runs WHERE id = ?", (proposal["run_id"],)).fetchone()
-        email = get_email(conn, proposal["email_id"])
-        try:
-            order = get_customer_order(conn, proposal["order_id"], email["from_email"])
-            check_refund(order, proposal["refund_cents"], limits)
-        except RuleError as e:
-            raise HTTPException(409, str(e))
 
-        apply_refund(conn, proposal_id, "human")
-    return list_emails()
+@app.post("/proposals/{proposal_id}/resend")
+def resend(proposal_id: int):
+    """Send an approved reply again after it failed."""
+    return carry_out(retry_reply, proposal_id)
+
+
+@app.get("/gmail")
+def gmail_status():
+    return gmail.status()
+
+
+@app.get("/gmail/connect")
+def gmail_connect(request: Request):
+    """Open this in the browser to sign in. Problems show in the dashboard's banner."""
+    try:
+        return RedirectResponse(gmail.start_sign_in(str(request.url_for("gmail_callback"))))
+    except gmail.GmailError as e:
+        gmail.set_status(str(e))
+        return RedirectResponse(DASHBOARD_URL)
+
+
+@app.get("/gmail/callback")
+def gmail_callback(state: str = "", code: str = "", error: str = ""):
+    try:
+        if error:
+            raise gmail.GmailDisconnected(f"Google sign-in was cancelled: {error}")
+        gmail.finish_sign_in(state, code)
+        gmail.set_status(None)
+        inbox.check_now()
+    except gmail.GmailError as e:
+        gmail.set_status(str(e))
+    return RedirectResponse(DASHBOARD_URL)

@@ -16,6 +16,10 @@ def start():
     """Start the workers and pick up anything still queued from before a restart."""
     global pool
     pool = ThreadPoolExecutor(WORKERS, thread_name_prefix="agent")
+    submit_waiting()
+
+
+def submit_waiting():
     with connect() as conn:
         waiting = [row["id"] for row in conn.execute("SELECT id FROM runs WHERE status = 'queued' ORDER BY id")]
     submit(waiting)
@@ -32,8 +36,22 @@ def submit(run_ids):
         pool.submit(process, run_id)
 
 
+def is_running() -> bool:
+    with connect() as conn:
+        return bool(conn.execute("SELECT running FROM agent_switch").fetchone()["running"])
+
+
+def switch(running: bool):
+    """Start or stop the agent. Stopping lets current runs finish; starting picks up what waited."""
+    with connect() as conn:
+        conn.execute("UPDATE agent_switch SET running = ?", (running,))
+    if running:
+        submit_waiting()
+
+
 def claim(run_id):
-    """Mark a queued run as running and return its email, or None if it was cancelled.
+    """Mark a queued run as running and return its email, or None if the agent is stopped
+    or another worker already took it.
 
     The settings are copied now, not when the run was queued, so turning full autonomy
     off or lowering a limit also covers everything still waiting.
@@ -43,7 +61,8 @@ def claim(run_id):
             "UPDATE runs SET status = 'running', auto_approve_cents = s.auto_approve_cents, "
             "max_refund_cents = s.max_refund_cents, refund_window_days = s.refund_window_days, "
             "full_autonomy = s.full_autonomy FROM settings AS s "
-            "WHERE runs.id = ? AND runs.status = 'queued'", (run_id,)).rowcount
+            "WHERE runs.id = ? AND runs.status = 'queued' "
+            "AND (SELECT running FROM agent_switch)", (run_id,)).rowcount
         if not claimed:
             return None
         return dict(conn.execute(

@@ -14,3 +14,7 @@ node_modules/
 .next/
 next-env.d.ts
 *.tsbuildinfo
+
+# Gmail sign-in (credentials.json, token.json, and the traffic script's token)
+credentials*.json
+token*.json
