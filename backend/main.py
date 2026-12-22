@@ -1,4 +1,5 @@
-"""HTTP API. The approve endpoint is the only code that can refund an order."""
+"""HTTP API: refund settings, agent runs, approvals and the records behind them."""
+import json
 import logging
 import os
 import sqlite3
@@ -9,10 +10,11 @@ import anthropic
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 
 from agent import run_agent
 from db import connect, init_db
-from policy import RuleError, check_refund, get_customer_order
+from policy import RuleError, apply_refund, check_refund, get_customer_order
 
 load_dotenv(Path(__file__).parent.parent / ".env")
 log = logging.getLogger("uvicorn.error")
@@ -28,8 +30,56 @@ app = FastAPI(lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "PUT"],
 )
+
+
+class Settings(BaseModel):
+    auto_approve_cents: int = Field(ge=0, le=100_000_000)
+    max_refund_cents: int = Field(ge=0, le=100_000_000)
+    refund_window_days: int = Field(ge=0, le=3650)
+    full_autonomy: bool
+
+
+@app.get("/settings")
+def read_settings() -> Settings:
+    with connect() as conn:
+        return Settings(**conn.execute("SELECT * FROM settings").fetchone())
+
+
+@app.put("/settings")
+def save_settings(settings: Settings) -> Settings:
+    """Change the refund rules. Only runs started after this use them."""
+    if settings.auto_approve_cents > settings.max_refund_cents:
+        raise HTTPException(400, "The automatic limit can't be higher than the rejection limit")
+    with connect() as conn:
+        conn.execute(
+            "UPDATE settings SET auto_approve_cents = :auto_approve_cents, "
+            "max_refund_cents = :max_refund_cents, refund_window_days = :refund_window_days, "
+            "full_autonomy = :full_autonomy",
+            settings.model_dump(),
+        )
+    return settings
+
+
+@app.get("/records")
+def read_records():
+    """The stored data, so a person can check the agent's work against it."""
+    with connect() as conn:
+        orders, emails, runs, calls = (
+            [dict(row) for row in conn.execute(query)] for query in (
+                "SELECT * FROM orders ORDER BY id",
+                "SELECT * FROM emails ORDER BY id",
+                "SELECT * FROM runs ORDER BY id DESC",
+                "SELECT * FROM tool_calls ORDER BY id",
+            )
+        )
+    for call in calls:
+        call["input"] = json.loads(call.pop("input_json"))
+        call["result"] = json.loads(call.pop("result_json"))
+    for run in runs:
+        run["tool_calls"] = [call for call in calls if call["run_id"] == run["id"]]
+    return {"orders": orders, "emails": emails, "runs": runs}
 
 
 def get_email(conn, email_id):
@@ -67,7 +117,12 @@ def start_run(email_id: int):
             email = get_email(conn, email_id)
             if conn.execute("SELECT 1 FROM proposals WHERE email_id = ?", (email_id,)).fetchone():
                 raise HTTPException(409, "This email already has a proposal")
-            run_id = conn.execute("INSERT INTO runs (email_id) VALUES (?)", (email_id,)).lastrowid
+            run_id = conn.execute(
+                "INSERT INTO runs (email_id, auto_approve_cents, max_refund_cents, refund_window_days, "
+                "full_autonomy) SELECT ?, auto_approve_cents, max_refund_cents, refund_window_days, "
+                "full_autonomy FROM settings",
+                (email_id,),
+            ).lastrowid
     except sqlite3.IntegrityError:
         raise HTTPException(409, "The agent is already working on this email")
 
@@ -95,7 +150,7 @@ def start_run(email_id: int):
 
 @app.post("/proposals/{proposal_id}/approve")
 def approve(proposal_id: int):
-    """Simulate the refund and the reply. Both are only recorded in the database."""
+    """A person approves a pending proposal. The refund and reply are simulated."""
     with connect() as conn:
         # Take the write lock first, so two clicks can't both see 'pending'.
         conn.execute("BEGIN IMMEDIATE")
@@ -105,16 +160,14 @@ def approve(proposal_id: int):
         if proposal["status"] != "pending":
             raise HTTPException(409, f"Proposal is already {proposal['status']}")
 
-        # Check the rules again: the order may have changed since the proposal.
+        # Check the run's rules again: the order may have changed since the proposal.
+        limits = conn.execute("SELECT * FROM runs WHERE id = ?", (proposal["run_id"],)).fetchone()
         email = get_email(conn, proposal["email_id"])
         try:
             order = get_customer_order(conn, proposal["order_id"], email["from_email"])
-            check_refund(order, proposal["refund_cents"])
+            check_refund(order, proposal["refund_cents"], limits)
         except RuleError as e:
             raise HTTPException(409, str(e))
 
-        conn.execute("UPDATE orders SET status = 'refunded', refunded_cents = ? WHERE id = ?",
-                     (proposal["refund_cents"], order["id"]))
-        conn.execute("UPDATE proposals SET status = 'approved', approved_at = CURRENT_TIMESTAMP "
-                     "WHERE id = ?", (proposal_id,))
+        apply_refund(conn, proposal_id, "human")
     return read_email(proposal["email_id"])

@@ -23,13 +23,27 @@ CREATE TABLE IF NOT EXISTS emails (
     subject TEXT NOT NULL,
     body TEXT NOT NULL
 );
+-- The user's current refund rules: a single row, copied onto each run when it starts.
+CREATE TABLE IF NOT EXISTS settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    auto_approve_cents INTEGER NOT NULL DEFAULT 5000,   -- up to this: no human needed
+    max_refund_cents INTEGER NOT NULL DEFAULT 20000,    -- above this: rejected
+    refund_window_days INTEGER NOT NULL DEFAULT 30,
+    full_autonomy INTEGER NOT NULL DEFAULT 0            -- 1: no refund waits for a human
+);
+INSERT OR IGNORE INTO settings (id) VALUES (1);
 -- One row each time the agent works on an email.
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY,
     email_id INTEGER NOT NULL REFERENCES emails(id),
     status TEXT NOT NULL DEFAULT 'running',        -- running | completed | failed
     summary TEXT,                                  -- agent's closing text, or the error
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    -- The rules this run used. Defaults match how runs worked before settings existed.
+    auto_approve_cents INTEGER NOT NULL DEFAULT 0,
+    max_refund_cents INTEGER NOT NULL DEFAULT 20000,
+    refund_window_days INTEGER NOT NULL DEFAULT 30,
+    full_autonomy INTEGER NOT NULL DEFAULT 0
 );
 -- Every tool call, its result, and the agent's stated reason.
 CREATE TABLE IF NOT EXISTS tool_calls (
@@ -52,7 +66,8 @@ CREATE TABLE IF NOT EXISTS proposals (
     reason TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending',        -- pending | approved
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    approved_at TEXT
+    approved_at TEXT,
+    approved_by TEXT                               -- auto | human
 );
 -- The database itself blocks two runs, or two pending proposals, for one email.
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_run
@@ -60,6 +75,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_active_run
 CREATE UNIQUE INDEX IF NOT EXISTS one_pending_proposal
     ON proposals(email_id) WHERE status = 'pending';
 """
+
+# Columns added after the first version, for databases created before them.
+ADDED_COLUMNS = [
+    ("runs", "auto_approve_cents", "INTEGER NOT NULL DEFAULT 0"),
+    ("runs", "max_refund_cents", "INTEGER NOT NULL DEFAULT 20000"),
+    ("runs", "refund_window_days", "INTEGER NOT NULL DEFAULT 30"),
+    ("proposals", "approved_by", "TEXT"),
+    ("settings", "full_autonomy", "INTEGER NOT NULL DEFAULT 0"),
+    ("runs", "full_autonomy", "INTEGER NOT NULL DEFAULT 0"),
+]
 
 
 @contextmanager
@@ -78,6 +103,9 @@ def connect():
 def init_db():
     with connect() as conn:
         conn.executescript(SCHEMA)
+        for table, column, definition in ADDED_COLUMNS:
+            if column not in [row["name"] for row in conn.execute(f"PRAGMA table_info({table})")]:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
         # A run still marked running at startup was cut off by a shutdown.
         conn.execute(
             "UPDATE runs SET status = 'failed', summary = 'Server stopped during the run' "
