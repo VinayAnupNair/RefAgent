@@ -1,143 +1,144 @@
-"use client";
+import { useState, type FormEvent } from "react";
+import { daysSince, dollars, type Limits, type Order } from "./api";
 
-import { useEffect, useState, type FormEvent } from "react";
-import { dollars, request, type Limits } from "./api";
+export type RulesForm = { auto: string; max: string; days: string };
 
-type Form = { auto: string; max: string; days: string };
-
-const toForm = (l: Limits): Form => ({
+export const toForm = (l: Limits): RulesForm => ({
   auto: (l.auto_approve_cents / 100).toFixed(2),
   max: (l.max_refund_cents / 100).toFixed(2),
   days: String(l.refund_window_days),
 });
 
-const toLimits = (f: Form): Omit<Limits, "full_autonomy"> => ({
+const toLimits = (f: RulesForm, full_autonomy: boolean): Limits => ({
   auto_approve_cents: Math.round(Number(f.auto) * 100),
   max_refund_cents: Math.round(Number(f.max) * 100),
   refund_window_days: Number(f.days),
+  full_autonomy,
 });
 
-/** The refund limits. onReady(false) while edits are unsaved, so a run can't use stale rules. */
-export default function Rules({ disabled, onReady }: { disabled: boolean; onReady: (ready: boolean) => void }) {
-  const [form, setForm] = useState<Form | null>(null);
-  const [saved, setSaved] = useState(true);
-  const [stored, setStored] = useState<Limits | null>(null); // what the backend has now
+type Props = {
+  stored: Limits; // what the backend has now
+  form: RulesForm;
+  onEdit: (form: RulesForm) => void;
+  dirty: boolean;
+  orders: Order[];
+  busy: boolean;
+  save: (limits: Limits, resetForm: boolean) => Promise<void>;
+};
+
+export default function Rules({ stored, form, onEdit, dirty, orders, busy, save }: Props) {
   const [confirming, setConfirming] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
+  const autonomous = stored.full_autonomy;
+  const limits = toLimits(form, autonomous);
+  const crossed = limits.auto_approve_cents > limits.max_refund_cents;
 
-  useEffect(() => {
-    request<Limits>("/settings")
-      .then((limits) => {
-        setForm(toForm(limits));
-        setStored(limits);
-        onReady(true);
-      })
-      .catch((e: Error) => setError(e.message));
-  }, [onReady]);
-
-  function edit(change: Partial<Form>) {
-    setForm((f) => f && { ...f, ...change });
-    setSaved(false);
-    onReady(false);
-  }
-
-  async function save(event: FormEvent) {
+  function submit(event: FormEvent) {
     event.preventDefault();
-    if (!form || !stored) return;
-    setSaving(true);
-    setError("");
-    try {
-      const limits = await request<Limits>("/settings", "PUT", {
-        ...toLimits(form), full_autonomy: stored.full_autonomy,
-      });
-      setForm(toForm(limits));
-      setStored(limits);
-      setSaved(true);
-      onReady(true);
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setSaving(false);
-    }
+    save(limits, true);
   }
 
   // Applies at once and leaves any unsaved edits to the limits alone.
   async function setAutonomy(on: boolean) {
-    if (!stored) return;
-    setSaving(true);
-    setError("");
-    try {
-      setStored(await request<Limits>("/settings", "PUT", { ...stored, full_autonomy: on }));
-      setConfirming(false);
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setSaving(false);
-    }
+    await save({ ...stored, full_autonomy: on }, false);
+    setConfirming(false);
   }
 
-  const limits = form && toLimits(form);
-  const locked = disabled || saving;
-  const autonomous = stored?.full_autonomy ?? false;
+  const field = (key: keyof RulesForm, label: string, max: string, step: string, off = false) => (
+    <label>
+      {label}
+      <input type="number" min="0" max={max} step={step} required disabled={busy || off}
+        value={form[key]} onChange={(e) => onEdit({ ...form, [key]: e.target.value })} />
+    </label>
+  );
 
   return (
-    <section>
-      <h2>Refund rules</h2>
-      <p className="muted">Changes apply to every email the agent hasn't started yet, including queued ones.</p>
-      {error && <p className="error spaced" role="alert">{error}</p>}
-      {form && limits && (
-        <form onSubmit={save}>
-          <div className="fields">
-            <label>
-              Approve automatically up to ($)
-              <input type="number" min="0" max="1000000" step="0.01" required disabled={locked || autonomous}
-                value={form.auto} onChange={(e) => edit({ auto: e.target.value })} />
-            </label>
-            <label>
-              Reject above ($)
-              <input type="number" min="0" max="1000000" step="0.01" required disabled={locked}
-                value={form.max} onChange={(e) => edit({ max: e.target.value })} />
-            </label>
-            <label>
-              Days since delivery allowed
-              <input type="number" min="0" max="3650" step="1" required disabled={locked}
-                value={form.days} onChange={(e) => edit({ days: e.target.value })} />
-            </label>
-          </div>
-          {!autonomous && limits.auto_approve_cents < limits.max_refund_cents && (
-            <p className="muted spaced">
-              Refunds over {dollars(limits.auto_approve_cents)} and up to {dollars(limits.max_refund_cents)} wait
-              for your approval.
-            </p>
-          )}
-          <button disabled={locked || saved}>{saving ? "Saving…" : saved ? "Rules saved" : "Save rules"}</button>
+    <div className="rules-view">
+      <section className="panel">
+        <form className="scroll" onSubmit={submit}>
+          <h2>Refund rules</h2>
+          <p className="muted">Changes apply to every email the agent hasn&apos;t started, including queued ones.</p>
+          {field("auto", "Approve automatically up to ($)", "1000000", "0.01", autonomous)}
+          {field("max", "Reject above ($)", "1000000", "0.01")}
+          {field("days", "Days since delivery allowed", "3650", "1")}
+          {crossed && <p className="error" role="alert">The automatic limit can&apos;t be higher than the rejection limit.</p>}
+          <button className="primary" disabled={busy || !dirty || crossed}>{dirty ? "Save rules" : "Rules saved"}</button>
         </form>
-      )}
-      {stored && (autonomous ? (
-        <div className="warning" role="status">
-          <strong>Full autonomy is on</strong>
-          <p>
-            The agent refunds up to {dollars(stored.max_refund_cents)} and replies to customers without asking you.
-          </p>
-          <button className="danger" disabled={locked} onClick={() => setAutonomy(false)}>Turn off full autonomy</button>
+      </section>
+
+      <Preview limits={limits} orders={orders} />
+
+      <section className="panel autonomy">
+        <div className="scroll">
+          {autonomous ? (
+            <>
+              <h2><i className="dot red" />Full autonomy is on</h2>
+              <p>The agent refunds up to {dollars(stored.max_refund_cents)} and replies to customers without asking you.</p>
+              <button className="danger" disabled={busy} onClick={() => setAutonomy(false)}>Turn off full autonomy</button>
+            </>
+          ) : confirming ? (
+            <div role="alert">
+              <h2><i className="dot red" />Let the agent act without you?</h2>
+              <p>
+                Every refund up to {dollars(stored.max_refund_cents)} will be approved, and its reply sent, before you
+                see it. The agent can be wrong, or be misled by what a customer writes. Your rejection limit and
+                delivery window still apply. This is a demo, so refunds and replies are simulated.
+              </p>
+              <div className="actions">
+                <button className="danger" disabled={busy} onClick={() => setAutonomy(true)}>Turn on full autonomy</button>
+                <button disabled={busy} onClick={() => setConfirming(false)}>Cancel</button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <h2>Full autonomy</h2>
+              <p className="muted">Let the agent refund and reply without waiting for you, up to your rejection limit.</p>
+              <button className="danger-outline" disabled={busy} onClick={() => setConfirming(true)}>Full autonomy…</button>
+            </>
+          )}
         </div>
-      ) : confirming ? (
-        <div className="warning" role="alert">
-          <strong>Let the agent act without you?</strong>
-          <p>
-            Every refund up to {dollars(stored.max_refund_cents)} will be approved, and its reply sent, before you see
-            it. The agent can be wrong, or be misled by what a customer writes. Your rejection limit and delivery
-            window still apply. This is a demo, so refunds and replies are simulated.
-          </p>
-          <div className="actions">
-            <button className="danger" disabled={locked} onClick={() => setAutonomy(true)}>Turn on full autonomy</button>
-            <button className="plain" disabled={saving} onClick={() => setConfirming(false)}>Cancel</button>
-          </div>
+      </section>
+    </div>
+  );
+}
+
+/** Where each sample order would land under the rules on screen, updated while typing. */
+function Preview({ limits, orders }: { limits: Limits; orders: Order[] }) {
+  const { auto_approve_cents: auto, max_refund_cents: max, refund_window_days: days, full_autonomy } = limits;
+  const lane = (o: Order) => {
+    if (o.price_cents > max || daysSince(o.delivered_on) > days) return "reject";
+    return full_autonomy || o.price_cents <= auto ? "auto" : "ask";
+  };
+  const lanes = [
+    { key: "auto", tone: "green", title: "Automatic", range: `Up to ${dollars(full_autonomy ? max : auto)}` },
+    { key: "ask", tone: "amber", title: "Needs approval",
+      range: full_autonomy || auto >= max ? "Nothing waits for you" : `Over ${dollars(auto)}, up to ${dollars(max)}` },
+    { key: "reject", tone: "gray", title: "Rejected", range: `Over ${dollars(max)}, or after ${days} days` },
+  ];
+  const open = orders.filter((o) => o.status === "delivered");
+
+  return (
+    <section className="panel preview">
+      <div className="scroll">
+        <h2>What these rules would do</h2>
+        <p className="muted">
+          Each order not yet refunded, if its customer asked for the full price back. The agent also checks that
+          the item is defective.
+        </p>
+        <div className="lanes">
+          {lanes.map(({ key, tone, title, range }) => (
+            <div key={key} className="lane">
+              <h4><i className={`dot ${tone}`} />{title}</h4>
+              <p className="muted small">{range}</p>
+              {open.filter((o) => lane(o) === key).map((o) => (
+                <div className="chip" key={o.id}>
+                  <span className="line"><span>{o.item}</span><span className="num">{dollars(o.price_cents)}</span></span>
+                  <span className="muted small">{daysSince(o.delivered_on)} days ago</span>
+                </div>
+              ))}
+            </div>
+          ))}
         </div>
-      ) : (
-        <button className="outline" disabled={locked} onClick={() => setConfirming(true)}>Full autonomy…</button>
-      ))}
+      </div>
     </section>
   );
 }

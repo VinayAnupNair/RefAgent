@@ -1,77 +1,93 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { describeRules, dollars, request, type Limits } from "./api";
-import Records from "./records";
-import Rules from "./rules";
-
-type EmailState = {
-  email: { id: number; from_email: string; subject: string; body: string };
-  run: (Limits & { status: "queued" | "running" | "completed" | "failed"; summary: string | null }) | null;
-  proposal: {
-    id: number;
-    refund_cents: number;
-    reply: string;
-    reason: string;
-    status: "pending" | "approved";
-    approved_by: "auto" | "human" | null;
-  } | null;
-  order: { id: string; item: string; price_cents: number; status: string } | null;
-};
+import { useCallback, useEffect, useState } from "react";
+import { Activity as ActivityIcon, Database, Inbox, Moon, SlidersHorizontal, Sun } from "lucide-react";
+import Activity from "./activity";
+import { dollars, isOpen, request, shortDollars, type EmailState, type Limits, type Records } from "./api";
+import Data from "./data";
+import Queue from "./queue";
+import Rules, { toForm, type RulesForm } from "./rules";
 
 const POLL_MS = 1500;
+const VIEWS = ["Queue", "Activity", "Data", "Rules"] as const;
+type View = (typeof VIEWS)[number];
+const ICONS = { Queue: Inbox, Activity: ActivityIcon, Data: Database, Rules: SlidersHorizontal };
 
-const isOpen = ({ run }: EmailState) => run?.status === "queued" || run?.status === "running";
+const isTodo = ({ run }: EmailState) => !run || run.status === "failed";
+const isPending = ({ proposal }: EmailState) => proposal?.status === "pending";
+const isRefunded = ({ proposal }: EmailState) => proposal?.status === "approved";
 
-/** Label and badge colour for an email's place in the queue. */
-function progress({ run, proposal }: EmailState): [string, string] {
-  if (proposal?.status === "pending") return ["Needs approval", "pending"];
-  if (proposal) return [proposal.approved_by === "auto" ? "Refunded automatically" : "Refunded by you", "approved"];
-  if (!run) return ["New", "neutral"];
-  return ({
-    queued: ["Queued", "neutral"],
-    running: ["Agent is working…", "working"],
-    completed: ["No refund", "neutral"],
-    failed: ["Failed", "failed"],
-  } as Record<string, [string, string]>)[run.status];
+const FILTERS: { key: string; label: string; test: (item: EmailState) => boolean }[] = [
+  { key: "all", label: "All", test: () => true },
+  { key: "pending", label: "Needs approval", test: isPending },
+  { key: "refunded", label: "Refunded", test: isRefunded },
+  { key: "none", label: "No refund", test: ({ run, proposal }) => !proposal && run?.status === "completed" },
+];
+
+type Loaded = { items: EmailState[]; records: Records };
+
+async function fetchAll(): Promise<Loaded> {
+  const [items, records] = await Promise.all([request<EmailState[]>("/emails"), request<Records>("/records")]);
+  return { items, records };
 }
 
 export default function Home() {
-  const [items, setItems] = useState<EmailState[] | null>(null);
+  const [data, setData] = useState<Loaded | null>(null);
+  const [limits, setLimits] = useState<Limits | null>(null);
+  const [form, setForm] = useState<RulesForm | null>(null);
+  const [view, setView] = useState<View>("Queue");
+  const [filter, setFilter] = useState("all");
   const [selectedId, setSelectedId] = useState(1);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [view, setView] = useState<"review" | "data">("review");
-  const [rulesReady, setRulesReady] = useState(false);
 
-  async function send(path: string, method?: string) {
+  /** Run one user action at a time and show its error, if any. */
+  const perform = useCallback(async (action: () => Promise<void>) => {
     setBusy(true);
     setError("");
     try {
-      setItems(await request<EmailState[]>(path, method));
+      await action();
     } catch (e) {
       setError((e as Error).message);
     } finally {
       setBusy(false);
     }
-  }
-
-  useEffect(() => {
-    send("/emails");
   }, []);
 
-  // Follow the queue while it's moving. Paused during a click's own request, so an
-  // older poll can't overwrite its result.
-  const active = items?.some(isOpen) ?? false;
+  const load = useCallback(() => perform(async () => {
+    const [loaded, settings] = await Promise.all([fetchAll(), request<Limits>("/settings")]);
+    setData(loaded);
+    setLimits(settings);
+    setForm(toForm(settings));
+  }), [perform]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const act = (path: string, method: string) => perform(async () => {
+    await request(path, method);
+    setData(await fetchAll());
+  });
+
+  const saveLimits = (next: Limits, resetForm: boolean) => perform(async () => {
+    const saved = await request<Limits>("/settings", "PUT", next);
+    setLimits(saved);
+    if (resetForm) setForm(toForm(saved));
+  });
+
+  // Follow the queue while it's moving. Paused during an action, so an older poll
+  // can't overwrite its result.
+  const active = data?.items.some(isOpen) ?? false;
   useEffect(() => {
     if (!active || busy) return;
     let current = true;
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
       try {
-        const next = await request<EmailState[]>("/emails");
+        const next = await fetchAll();
         if (current) {
-          setItems(next);
+          setData(next);
           setError("");
         }
       } catch (e) {
@@ -86,137 +102,129 @@ export default function Home() {
     };
   }, [active, busy]);
 
-  if (!items) {
-    return (
-      <main>
-        <h1>Support agent</h1>
-        {error ? <p className="error" role="alert">{error}</p> : <p className="muted">Loading…</p>}
-      </main>
-    );
-  }
+  if (!data || !limits || !form) return <Skeleton error={error} busy={busy} retry={load} />;
 
-  const count = (test: (item: EmailState) => boolean) => items.filter(test).length;
-  const todo = count(({ run }) => !run || run.status === "failed");
-  const queued = count(({ run }) => run?.status === "queued");
-  const selected = items.find((item) => item.email.id === selectedId) ?? items[0];
+  const { items, records } = data;
+  const saved = toForm(limits);
+  const dirty = form.auto !== saved.auto || form.max !== saved.max || form.days !== saved.days;
+  const shown = items.filter(FILTERS.find((f) => f.key === filter)!.test);
+  const todo = items.filter(isTodo).length;
+  const pending = items.filter(isPending).length;
+  const queued = items.filter(({ run }) => run?.status === "queued").length;
+  const refunded = items.filter(isRefunded).reduce((sum, { proposal }) => sum + proposal!.refund_cents, 0);
 
   return (
-    <main>
-      <h1>Support agent</h1>
-      <nav>
-        <button aria-pressed={view === "review"} onClick={() => setView("review")}>Review</button>
-        <button aria-pressed={view === "data"} onClick={() => setView("data")}>Data</button>
-      </nav>
-      {error && <p className="error" role="alert">{error}</p>}
-
-      {view === "data" && <Records />}
-
-      {/* Hidden rather than removed, so unsaved rule edits survive a look at the data. */}
-      <div hidden={view !== "review"}>
-        <Rules disabled={busy} onReady={setRulesReady} />
-
-        <section>
-          <h2>Queue</h2>
-          <p className="muted" role="status">
-            {todo} to do, {count(isOpen)} in progress, {count((i) => i.proposal?.status === "pending")} need
-            approval, {count((i) => i.proposal?.status === "approved")} refunded
-          </p>
-          <ul className="queue">
-            {items.map((item) => {
-              const [label, style] = progress(item);
-              return (
-                <li key={item.email.id}>
-                  <button aria-pressed={item === selected} onClick={() => setSelectedId(item.email.id)}>
-                    <span>
-                      <strong>{item.email.subject}</strong>
-                      <br />
-                      <span className="muted">{item.email.from_email}</span>
-                    </span>
-                    <span className="outcome">
-                      {item.proposal && dollars(item.proposal.refund_cents)}
-                      <span className={`badge ${style}`}>{label}</span>
-                    </span>
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-          <div className="actions">
-            {todo > 0 && (
-              <button disabled={busy || !rulesReady} onClick={() => send("/queue", "POST")}>
-                {rulesReady ? `Run all (${todo})` : "Save the rules to run"}
+    <div className="shell">
+      <aside>
+        <div className="brand"><h1>RefAgent</h1><ThemeToggle /></div>
+        <nav aria-label="Views">
+          {VIEWS.map((name) => {
+            const Icon = ICONS[name];
+            return (
+              <button key={name} aria-current={view === name ? "page" : undefined} onClick={() => setView(name)}>
+                <Icon size={16} strokeWidth={1.75} aria-hidden />
+                {name}
+                {name === "Queue" && todo + pending > 0 && (
+                  <span className={`tally num ${pending > 0 ? "amber" : ""}`} title={`${pending} need approval, ${todo} to run`}>
+                    {todo + pending}
+                  </span>
+                )}
+                {name === "Rules" && dirty && <span className="tally">Unsaved</span>}
               </button>
-            )}
-            {queued > 0 && (
-              <button className="outline" disabled={busy} onClick={() => send("/queue", "DELETE")}>
-                Stop queue ({queued} waiting)
-              </button>
-            )}
-          </div>
-        </section>
+            );
+          })}
+        </nav>
+        <button className="mode" onClick={() => setView("Rules")}>
+          <i className={`dot ${limits.full_autonomy ? "red" : "green"}`} />
+          {limits.full_autonomy
+            ? `Full autonomy up to ${shortDollars(limits.max_refund_cents)}`
+            : `Approval required over ${shortDollars(limits.auto_approve_cents)}`}
+        </button>
+      </aside>
 
-        {selected && (
-          <Detail item={selected} busy={busy} rulesReady={rulesReady} send={send} />
+      <header>
+        <div className="tabs" role="group" aria-label="Filter the queue">
+          {FILTERS.map(({ key, label, test }) => (
+            <button key={key} aria-pressed={view === "Queue" && filter === key}
+              onClick={() => { setFilter(key); setView("Queue"); }}>
+              {label} <span className="num muted">{items.filter(test).length}</span>
+            </button>
+          ))}
+        </div>
+        <div className="actions">
+          {refunded > 0 && <span className="muted num">{dollars(refunded)} refunded</span>}
+          {queued > 0 && (
+            <button className="danger-outline" disabled={busy} onClick={() => act("/queue", "DELETE")}>
+              Stop queue ({queued} waiting)
+            </button>
+          )}
+          {todo > 0 && (dirty
+            ? <button onClick={() => setView("Rules")}>Save rules to run</button>
+            : <button className="primary" disabled={busy} onClick={() => act("/queue", "POST")}>Run all ({todo})</button>
+          )}
+        </div>
+      </header>
+
+      <main>
+        {error && <p className="error banner" role="alert">{error}</p>}
+        {view === "Queue" && (
+          <Queue items={shown} records={records} selectedId={selectedId} onSelect={setSelectedId}
+            busy={busy} canRun={!dirty} act={act} />
         )}
-      </div>
-    </main>
+        {view === "Activity" && <Activity records={records} />}
+        {view === "Data" && <Data records={records} />}
+        {view === "Rules" && (
+          <Rules stored={limits} form={form} onEdit={setForm} dirty={dirty} orders={records.orders}
+            busy={busy} save={saveLimits} />
+        )}
+      </main>
+    </div>
   );
 }
 
-function Detail({ item, busy, rulesReady, send }: {
-  item: EmailState;
-  busy: boolean;
-  rulesReady: boolean;
-  send: (path: string, method?: string) => void;
-}) {
-  const { email, run, proposal, order } = item;
-  const [label, style] = progress(item);
+/** Dark unless the user picks light, which is remembered in this browser. */
+function ThemeToggle() {
+  const [light, setLight] = useState(false);
 
+  useEffect(() => {
+    setLight(localStorage.getItem("theme") === "light");
+  }, []);
+  useEffect(() => {
+    document.documentElement.dataset.theme = light ? "light" : "dark";
+  }, [light]);
+
+  function toggle() {
+    localStorage.setItem("theme", light ? "dark" : "light");
+    setLight(!light);
+  }
+  const Icon = light ? Moon : Sun;
+  const label = light ? "Switch to dark theme" : "Switch to light theme";
   return (
-    <>
-      <section>
-        <h2>{email.subject}</h2>
-        <p className="muted">From {email.from_email}</p>
-        <p className="text spaced">{email.body}</p>
-        {!proposal && !isOpen(item) && (
-          <button disabled={busy || !rulesReady} onClick={() => send(`/emails/${email.id}/run`, "POST")}>
-            {!rulesReady ? "Save the rules to run" : run ? "Run again" : "Run this email"}
-          </button>
-        )}
-      </section>
+    <button className="icon" onClick={toggle} aria-label={label} title={label}>
+      <Icon size={16} strokeWidth={1.75} aria-hidden />
+    </button>
+  );
+}
 
-      {!proposal && (run?.status === "completed" || run?.status === "failed") && (
-        <section>
-          <h2>{run.status === "failed" ? "Run failed" : "No refund proposed"}</h2>
-          <p className="muted">Rules for this run: {describeRules(run)}</p>
-          <p className="text spaced">{run.summary}</p>
-        </section>
-      )}
-
-      {proposal && order && (
-        <section>
-          <div className="row">
-            <h2>{proposal.status === "pending" ? "Proposed refund" : "Refund"}</h2>
-            <span className={`badge ${style}`}>{label}</span>
-          </div>
-          <p className="amount">{dollars(proposal.refund_cents)}</p>
-          <p className="muted">
-            Order #{order.id}, {order.item}, paid {dollars(order.price_cents)}. Order status: {order.status}
-          </p>
-          {run && <p className="muted">Rules for this run: {describeRules(run)}</p>}
-          <h3>Agent&apos;s reason</h3>
-          <p>{proposal.reason}</p>
-          <h3>Reply to customer</h3>
-          <p className="text">{proposal.reply}</p>
-          {proposal.status === "pending" ? (
-            <button disabled={busy} onClick={() => send(`/proposals/${proposal.id}/approve`, "POST")}>
-              Approve {dollars(proposal.refund_cents)} refund and reply
-            </button>
-          ) : (
-            <p className="muted spaced">Refund and reply simulated. No money moved and no email was sent.</p>
-          )}
-        </section>
-      )}
-    </>
+/** The queue's outline while the first load runs, or its error if that fails. */
+function Skeleton({ error, busy, retry }: { error: string; busy: boolean; retry: () => void }) {
+  const bars = (widths: number[]) => widths.map((width, i) => <i key={i} className="bone" style={{ width: `${width}%` }} />);
+  return (
+    <div className="shell" aria-busy={!error}>
+      <aside><div className="brand"><h1>RefAgent</h1></div></aside>
+      <header>
+        {error
+          ? <p className="error" role="alert">{error}</p>
+          : <span className="muted" role="status">Loading…</span>}
+        {error && <button disabled={busy} onClick={retry}>Try again</button>}
+      </header>
+      <main>
+        <div className="queue-view" aria-hidden>
+          <div className="panel">{[70, 55, 62, 48, 66, 58, 45, 64].map((w, i) => <div className="ghost" key={i}>{bars([w, w - 15])}</div>)}</div>
+          <div className="panel"><div className="scroll ghost">{bars([45, 30, 85, 80, 60])}</div></div>
+          <div className="panel"><div className="scroll ghost">{bars([40, 65, 90, 85, 50])}</div></div>
+        </div>
+      </main>
+    </div>
   );
 }
