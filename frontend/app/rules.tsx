@@ -84,7 +84,7 @@ export default function Rules({ disabled, onReady }: { disabled: boolean; onRead
   return (
     <section>
       <h2>Refund rules</h2>
-      <p className="muted">Set these before running the agent. Changes apply to new runs only.</p>
+      <p className="muted">Changes apply to every email the agent hasn't started yet, including queued ones.</p>
       {error && <p className="error spaced" role="alert">{error}</p>}
       {form && limits && (
         <form onSubmit={save}>

@@ -88,6 +88,9 @@ def propose_refund(conn, run_id, email, args):
     limits = get_limits(conn, run_id)
     order = get_customer_order(conn, args["order_id"], email["from_email"])
     check_refund(order, args["refund_cents"], limits)
+    if conn.execute("SELECT 1 FROM proposals WHERE order_id = ? AND status = 'pending'",
+                    (order["id"],)).fetchone():
+        raise RuleError("A refund for this order is already waiting for approval")
     if not args["reply"].strip():
         raise RuleError("The reply can't be empty")
     cursor = conn.execute(

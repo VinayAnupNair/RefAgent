@@ -73,9 +73,7 @@ export default function Records() {
         {records.runs.map((run) => (
           <div key={run.id}>
             <h3>Run {run.id}, email #{run.email_id}, {run.status}, {run.created_at} UTC</h3>
-            <p>
-              Rules used: {describeRules(run)}
-            </p>
+            {run.status !== "queued" && <p>Rules used: {describeRules(run)}</p>}
             {run.tool_calls.map((call) => (
               <details key={call.id}>
                 <summary><code>{call.tool_name}</code>{call.is_error ? " (failed)" : ""}: {call.reason}</summary>

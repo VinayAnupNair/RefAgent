@@ -75,3 +75,26 @@ button.outline:hover { background: #fdeeee; }
 button.plain { background: transparent; color: #1d2521; }
 button.plain:hover { background: #f6dada; }
 button:disabled, button.danger:disabled { background: #6b776f; color: #fff; box-shadow: none; }
+.neutral { background: #e8ebe7; color: #3f4943; }
+.working { background: #dfeaf7; color: #1d4673; }
+.failed { background: #fdeeee; color: #a32020; }
+.queue { margin: 16px 0 0; padding: 0; list-style: none; border-top: 1px solid #dde1dc; }
+.queue li { border-bottom: 1px solid #dde1dc; }
+.queue button {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font-weight: 400;
+  text-align: left;
+}
+.queue button:hover { background: #f4f5f3; }
+.queue button[aria-pressed="true"] { background: #e6f1ea; }
+.outcome { display: flex; gap: 10px; align-items: center; }
