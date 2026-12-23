@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 import gmail
 import inbox
 import worker
-from actions import execute_action, retry_reply
+from actions import execute_action, reject, retry_reply
 from db import connect, init_db
 from policy import RuleError
 
@@ -57,7 +57,7 @@ def read_settings() -> Settings:
 def save_settings(settings: Settings) -> Settings:
     """Change the refund rules. Runs that have already started keep the old ones."""
     if settings.auto_approve_cents > settings.max_refund_cents:
-        raise HTTPException(400, "The automatic limit can't be higher than the rejection limit")
+        raise HTTPException(400, "The automatic limit can't be higher than the override limit")
     with connect() as conn:
         conn.execute(
             "UPDATE settings SET auto_approve_cents = :auto_approve_cents, "
@@ -101,9 +101,8 @@ def email_state(conn, email_id):
     run = conn.execute(
         "SELECT * FROM runs WHERE email_id = ? ORDER BY id DESC LIMIT 1", (email_id,)
     ).fetchone()
-    proposal = conn.execute(
-        "SELECT * FROM proposals WHERE email_id = ? ORDER BY id DESC LIMIT 1", (email_id,)
-    ).fetchone()
+    # Only the latest run's proposal: after a rejection, a new run drafts the next one.
+    proposal = run and conn.execute("SELECT * FROM proposals WHERE run_id = ?", (run["id"],)).fetchone()
     order = proposal and conn.execute(
         "SELECT * FROM orders WHERE id = ?", (proposal["order_id"],)
     ).fetchone()
@@ -136,7 +135,7 @@ def queue_email(email_id: int):
             email = get_email(conn, email_id)
             if email["direction"] == "out" or email["skipped_reason"]:
                 raise HTTPException(409, "The agent doesn't answer this kind of email")
-            if conn.execute("SELECT 1 FROM proposals WHERE email_id = ?", (email_id,)).fetchone():
+            if conn.execute("SELECT 1 FROM proposals WHERE email_id = ? AND status != 'rejected'", (email_id,)).fetchone():
                 raise HTTPException(409, "This email already has a proposal")
             run_id = conn.execute(
                 "INSERT INTO runs (email_id, status) VALUES (?, 'queued')", (email_id,)).lastrowid
@@ -153,8 +152,9 @@ def queue_all():
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         ids = [row["id"] for row in conn.execute(
-            "SELECT id FROM emails WHERE direction = 'in' AND skipped_reason IS NULL AND NOT EXISTS (SELECT 1 FROM runs WHERE email_id = emails.id "
-            "AND status IN ('queued', 'running', 'completed')) ORDER BY id")]
+            "SELECT id FROM emails WHERE direction = 'in' AND skipped_reason IS NULL "
+            "AND COALESCE((SELECT status FROM runs WHERE email_id = emails.id ORDER BY id DESC LIMIT 1), 'failed') "
+            "= 'failed' ORDER BY id")]
         run_ids = [conn.execute(
             "INSERT INTO runs (email_id, status) VALUES (?, 'queued')", (i,)).lastrowid for i in ids]
     worker.submit(run_ids)
@@ -192,10 +192,25 @@ def carry_out(action, *args):
     return list_emails()
 
 
+class Approval(BaseModel):
+    override: bool = False
+
+
+class Rejection(BaseModel):
+    note: str = Field(default="", max_length=1000)
+
+
 @app.post("/proposals/{proposal_id}/approve")
-def approve(proposal_id: int):
+def approve(proposal_id: int, approval: Approval = Approval()):
     """A person approves a pending proposal: refund (simulated) and send the reply."""
-    return carry_out(execute_action, proposal_id, "human")
+    return carry_out(execute_action, proposal_id, "human", approval.override)
+
+
+@app.post("/proposals/{proposal_id}/reject")
+def reject_proposal(proposal_id: int, rejection: Rejection = Rejection()):
+    """A person turns a proposal down. The agent then drafts another reply, which also needs approval."""
+    require_api_key()
+    return carry_out(lambda: worker.submit([reject(proposal_id, rejection.note)]))
 
 
 @app.post("/proposals/{proposal_id}/resend")

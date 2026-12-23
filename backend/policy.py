@@ -15,7 +15,7 @@ def policy_text(limits) -> str:
     return (
         f"Defective items can be refunded within {limits['refund_window_days']} days of delivery. "
         f"A refund can't exceed the price paid. Refunds over ${limits['max_refund_cents'] / 100:.2f} "
-        "are rejected: if the right amount is higher, don't lower it to fit, and don't propose a refund. "
+        "need a human to override the limit: propose the right amount anyway, and never lower it to fit. "
         "Each order can be refunded once."
     )
 
@@ -29,22 +29,27 @@ def check_eligible(order, limits):
         raise RuleError(f"Delivered {days} days ago, past the {window}-day window")
 
 
-def check_refund(order, amount_cents: int, limits):
-    """Run when a refund is proposed, and again when a person approves it."""
+def check_refund(order, amount_cents: int, limits, override=False):
+    """Run when a refund is proposed, and again when it is carried out.
+
+    override lifts the hard limit only. Nothing lifts the other rules.
+    """
     check_eligible(order, limits)
     if amount_cents <= 0:
         raise RuleError("Refund must be more than 0 cents")
     if amount_cents > order["price_cents"]:
         raise RuleError(f"Refund can't exceed the {order['price_cents']} cents paid")
-    if amount_cents > limits["max_refund_cents"]:
-        raise RuleError(f"Rejected: refunds over {limits['max_refund_cents']} cents aren't allowed")
+    if amount_cents > limits["max_refund_cents"] and not override:
+        raise RuleError(f"Refunds over ${limits['max_refund_cents'] / 100:.2f} need an override")
 
 
 def can_auto_approve(amount_cents: int, limits) -> bool:
     """Small refunds need no human; replies without a refund (0 cents) do.
 
-    Full autonomy skips the human for both, but not the rules: check_refund still applies.
+    Full autonomy skips the human for both. Refunds over the hard limit always need one.
     """
+    if amount_cents > limits["max_refund_cents"]:
+        return False
     return bool(limits["full_autonomy"]) or 0 < amount_cents <= limits["auto_approve_cents"]
 
 

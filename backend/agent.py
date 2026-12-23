@@ -27,8 +27,8 @@ ask for the order number, and for the email address used to order if theirs has 
 about an order that isn't theirs.
 - If a refund isn't allowed, or the customer asks about something else, call propose_reply with a clear, kind \
 answer. Say only what you know from the tools; don't invent store policies or promise actions you can't take.
-- If the only problem is that the amount is over the store's limit, propose nothing. Explain the case in a short \
-final message to the reviewer instead.
+- If the right amount is over the store's limit, call propose_refund with it anyway. A human decides whether to \
+make an exception, and your reply is sent only if they do.
 
 Depending on the store's settings, a proposal is carried out automatically or held for a human, so make every one \
 correct as it stands.
@@ -79,6 +79,13 @@ def get_limits(conn, run_id):
     return conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
 
 
+def get_rejected(conn, email_id):
+    """The latest proposal for this email that a human rejected, if any."""
+    return conn.execute(
+        "SELECT * FROM proposals WHERE email_id = ? AND status = 'rejected' ORDER BY id DESC LIMIT 1",
+        (email_id,)).fetchone()
+
+
 def lookup_order(conn, run_id, email, args):
     return dict(get_customer_order(conn, args["order_id"], email["from_email"]))
 
@@ -99,7 +106,9 @@ def propose_refund(conn, run_id, email, args):
     # Take the write lock first: two runs must not both propose a refund for one order.
     conn.execute("BEGIN IMMEDIATE")
     order = get_customer_order(conn, args["order_id"], email["from_email"])
-    check_refund(order, args["refund_cents"], get_limits(conn, run_id))
+    if get_rejected(conn, email["id"]):
+        raise RuleError("A human turned down the refund for this email. Use propose_reply")
+    check_refund(order, args["refund_cents"], get_limits(conn, run_id), override=True)  # a human decides later
     if conn.execute("SELECT 1 FROM proposals WHERE order_id = ? AND status = 'pending'",
                     (order["id"],)).fetchone():
         raise RuleError("A refund for this order is already waiting for approval")
@@ -162,15 +171,32 @@ def describe_email(email: dict) -> str:
     })
 
 
+def describe_rejection(email_id: int) -> str:
+    """What the reviewer decided about the agent's earlier proposal, or nothing."""
+    with connect() as conn:
+        rejected = get_rejected(conn, email_id)
+    if rejected is None:
+        return ""
+    what = f"refund of ${rejected['refund_cents'] / 100:.2f}" if rejected["refund_cents"] else "reply"
+    return (
+        f"A human reviewer rejected your earlier {what} for this email. Call propose_reply with a new reply. "
+        + ("It must kindly say that we can't offer this refund. " if rejected["refund_cents"] else "")
+        + "Never mention the review, internal limits or the reviewer's note itself.\n"
+        + f"Rejected reply: {json.dumps(rejected['reply'])}\n"
+        + f"Reviewer's note: {json.dumps(rejected['reject_note'] or 'none')}\n\n"
+    )
+
+
 def finish(run_id: int, proposal_id: int) -> str:
     """Carry the proposal out now if the limits allow it, or leave it for a human."""
     with connect() as conn:
         limits = get_limits(conn, run_id)
         running = conn.execute("SELECT running FROM agent_switch").fetchone()["running"]
-        cents = conn.execute("SELECT refund_cents FROM proposals WHERE id = ?", (proposal_id,)).fetchone()[0]
+        proposal = conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+        redrafted = get_rejected(conn, proposal["email_id"]) is not None
     if not running:
         return "The agent was stopped, so this needs review"
-    if not can_auto_approve(cents, limits):
+    if redrafted or not can_auto_approve(proposal["refund_cents"], limits):
         return "Proposal saved for review"
     try:
         execute_action(proposal_id, "auto")
@@ -182,7 +208,8 @@ def finish(run_id: int, proposal_id: int) -> str:
 def run_agent(run_id: int, email: dict) -> str:
     """Loop until the agent saves a proposal or stops. Returns a short summary."""
     client = anthropic.Anthropic()
-    messages = [{"role": "user", "content": "Customer email:\n" + describe_email(email)}]
+    messages = [{"role": "user", "content":
+                 describe_rejection(email["id"]) + "Customer email:\n" + describe_email(email)}]
 
     for _ in range(MAX_TURNS):
         response = client.messages.create(

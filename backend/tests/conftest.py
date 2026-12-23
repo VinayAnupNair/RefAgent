@@ -139,5 +139,7 @@ def propose(box, rows):
             args.update(order_id=order_id, refund_cents=cents)
         result, is_error = agent.run_tool(run_id, email_row, "propose_refund" if cents else "propose_reply", args)
         assert not is_error, result
+        with db.connect() as conn:
+            conn.execute("UPDATE runs SET status = 'completed' WHERE id = ?", (run_id,))
         return run_id, result["proposal_id"]
     return run

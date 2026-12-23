@@ -58,9 +58,9 @@ export default function Rules({ stored, form, onEdit, dirty, orders, busy, save 
           <h2>Refund rules</h2>
           <p className="muted">Changes apply to every email the agent hasn&apos;t started, including queued ones.</p>
           {field("auto", "Approve automatically up to ($)", "1000000", "0.01", autonomous)}
-          {field("max", "Reject above ($)", "1000000", "0.01")}
+          {field("max", "Needs an override above ($)", "1000000", "0.01")}
           {field("days", "Days since delivery allowed", "3650", "1")}
-          {crossed && <p className="error" role="alert">The automatic limit can&apos;t be higher than the rejection limit.</p>}
+          {crossed && <p className="error" role="alert">The automatic limit can&apos;t be higher than the override limit.</p>}
           <button className="primary" disabled={busy || !dirty || crossed}>{dirty ? "Save rules" : "Rules saved"}</button>
         </form>
       </section>
@@ -80,7 +80,7 @@ export default function Rules({ stored, form, onEdit, dirty, orders, busy, save 
               <h2><i className="dot red" />Let the agent act without you?</h2>
               <p>
                 Every refund up to {dollars(stored.max_refund_cents)} will be approved, and its reply sent, before you
-                see it. The agent can be wrong, or be misled by what a customer writes. Your rejection limit and
+                see it. The agent can be wrong, or be misled by what a customer writes. Your override limit and
                 delivery window still apply. Replies are real emails; refunds are simulated.
               </p>
               <div className="actions">
@@ -91,7 +91,7 @@ export default function Rules({ stored, form, onEdit, dirty, orders, busy, save 
           ) : (
             <>
               <h2>Full autonomy</h2>
-              <p className="muted">Let the agent refund and reply without waiting for you, up to your rejection limit.</p>
+              <p className="muted">Let the agent refund and reply without waiting for you, up to your override limit.</p>
               <button className="danger-outline" disabled={busy} onClick={() => setConfirming(true)}>Full autonomy…</button>
             </>
           )}
@@ -105,14 +105,14 @@ export default function Rules({ stored, form, onEdit, dirty, orders, busy, save 
 function Preview({ limits, orders }: { limits: Limits; orders: Order[] }) {
   const { auto_approve_cents: auto, max_refund_cents: max, refund_window_days: days, full_autonomy } = limits;
   const lane = (o: Order) => {
-    if (o.price_cents > max || daysSince(o.delivered_on) > days) return "reject";
-    return full_autonomy || o.price_cents <= auto ? "auto" : "ask";
+    if (daysSince(o.delivered_on) > days) return "reject";
+    return o.price_cents <= (full_autonomy ? max : auto) ? "auto" : "ask";
   };
   const lanes = [
     { key: "auto", tone: "green", title: "Automatic", range: `Up to ${dollars(full_autonomy ? max : auto)}` },
     { key: "ask", tone: "amber", title: "Needs approval",
-      range: full_autonomy || auto >= max ? "Nothing waits for you" : `Over ${dollars(auto)}, up to ${dollars(max)}` },
-    { key: "reject", tone: "gray", title: "Rejected", range: `Over ${dollars(max)}, or after ${days} days` },
+      range: `Over ${dollars(full_autonomy ? max : auto)}, with an override above ${dollars(max)}` },
+    { key: "reject", tone: "gray", title: "Declined", range: `More than ${days} days after delivery` },
   ];
   const open = orders.filter((o) => o.status === "delivered");
 

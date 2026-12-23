@@ -38,6 +38,7 @@ export type EmailState = {
     approved_by: "auto" | "human" | null;
     reply_status: "sending" | "sent" | "failed" | null;
     reply_error: string | null;
+    overridden: number;
   } | null;
   order: Order | null;
 };
@@ -86,13 +87,18 @@ export function daysSince(date: string) {
 
 export const describeRules = (l: Limits) =>
   `${l.full_autonomy ? "Full autonomy" : `Automatic up to ${dollars(l.auto_approve_cents)}`}, ` +
-  `rejected above ${dollars(l.max_refund_cents)}, ${l.refund_window_days}-day window`;
+  `override above ${dollars(l.max_refund_cents)}, ${l.refund_window_days}-day window`;
 
 export const isOpen = ({ run }: EmailState) => run?.status === "queued" || run?.status === "running";
 
+/** A pending refund above the hard limit, which a person has to override. */
+export const isOverLimit = ({ run, proposal }: EmailState) =>
+  proposal?.status === "pending" && run !== null && proposal.refund_cents > run.max_refund_cents;
+
 /** Label and dot colour for an email's place in the queue. */
-export function progress({ run, proposal }: EmailState): [label: string, tone: string] {
-  if (proposal?.status === "pending") return ["Needs approval", "amber"];
+export function progress(item: EmailState): [label: string, tone: string] {
+  const { run, proposal } = item;
+  if (proposal?.status === "pending") return [isOverLimit(item) ? "Needs approval: over limit" : "Needs approval", "amber"];
   if (proposal?.reply_status === "failed") return ["Reply not sent", "red"];
   if (proposal?.refund_cents === 0) return ["Replied", "green"];
   if (proposal) return [proposal.approved_by === "auto" ? "Auto-refunded" : "Refunded by you", "green"];

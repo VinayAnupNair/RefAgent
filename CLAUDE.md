@@ -7,7 +7,8 @@ what cost. It's a demo: emails are real, refunds are simulated.
 ## Status
 
 - [x] Part 1: Gmail is the source of all mail (needs the user's `credentials.json` for the live check)
-- [ ] Part 2: rules the agent can't get around
+- [ ] Part 2: rules the agent can't get around (done: over-limit override, Reject; left: Edit, rule-breaking
+      tests, removing full autonomy)
 - [ ] Part 3: instrument everything
 - [ ] Part 4: monitoring dashboard
 - [ ] Part 5: `scripts/send_test_emails.py`

@@ -61,7 +61,10 @@ export function getVerdict({ email, run, proposal, order }: EmailState, calls: T
     const share = proposal.refund_cents === order?.price_cents ? "Full price paid" : `Part of the ${dollars(order?.price_cents ?? 0)} paid`;
     const limit = dollars(run.auto_approve_cents);
     const pending = proposal.status === "pending";
-    const how = pending ? `above the ${limit} automatic limit`
+    const over = proposal.refund_cents > run.max_refund_cents;
+    const hard = dollars(run.max_refund_cents);
+    const how = pending ? (over ? `above your ${hard} limit` : `above the ${limit} automatic limit`)
+      : proposal.overridden ? `approved by you over the ${hard} limit`
       : proposal.approved_by === "human" ? "approved by you"
       : run.full_autonomy ? "approved under full autonomy"
       : `within the ${limit} automatic limit`;
@@ -71,7 +74,8 @@ export function getVerdict({ email, run, proposal, order }: EmailState, calls: T
       reason: `${share}, ${how}.`,
       details,
       next: pending
-        ? "Approve to record the refund and email the reply below. The refund itself is simulated."
+        ? over ? "Override the limit to refund the customer, or reject it and the agent will draft a decline."
+        : "Approve to record the refund and email the reply below. The refund itself is simulated."
         : next,
     };
   }

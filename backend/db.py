@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS emails (
 CREATE TABLE IF NOT EXISTS settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     auto_approve_cents INTEGER NOT NULL DEFAULT 5000,   -- up to this: no human needed
-    max_refund_cents INTEGER NOT NULL DEFAULT 20000,    -- above this: rejected
+    max_refund_cents INTEGER NOT NULL DEFAULT 20000,    -- above this: a human must override
     refund_window_days INTEGER NOT NULL DEFAULT 30,
     full_autonomy INTEGER NOT NULL DEFAULT 0            -- 1: nothing waits for a human
 );
@@ -86,12 +86,15 @@ CREATE TABLE IF NOT EXISTS proposals (
     refund_cents INTEGER NOT NULL DEFAULT 0,
     reply TEXT NOT NULL,
     reason TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending',        -- pending | approved
+    status TEXT NOT NULL DEFAULT 'pending',        -- pending | approved | rejected
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     approved_at TEXT,
     approved_by TEXT,                              -- auto | human
     reply_status TEXT,                             -- sending | sent | failed, once approved
     reply_error TEXT,
+    overridden INTEGER NOT NULL DEFAULT 0,         -- 1: a human approved it over the hard limit
+    rejected_at TEXT,
+    reject_note TEXT,
     CHECK ((order_id IS NULL) = (refund_cents = 0))
 );
 -- The database itself blocks two open runs, or two pending proposals, for one email.
@@ -121,6 +124,14 @@ DEMO_ORDERS = [
 ]
 
 
+# Columns added since the first Gmail version, for databases created before them.
+ADDED_COLUMNS = [
+    ("proposals", "overridden", "INTEGER NOT NULL DEFAULT 0"),
+    ("proposals", "rejected_at", "TEXT"),
+    ("proposals", "reject_note", "TEXT"),
+]
+
+
 @contextmanager
 def connect():
     """Open a connection; commit on success, roll back on any exception."""
@@ -137,6 +148,9 @@ def connect():
 def init_db():
     with connect() as conn:
         conn.executescript(SCHEMA)
+        for table, column, definition in ADDED_COLUMNS:
+            if column not in [row["name"] for row in conn.execute(f"PRAGMA table_info({table})")]:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
         # Anything still in progress at startup was cut off by a shutdown.
         conn.execute(
             "UPDATE runs SET status = 'failed', summary = 'Server stopped during the run' "

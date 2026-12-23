@@ -1,6 +1,6 @@
 import { useState } from "react";
 import {
-  capitalize, describeRules, dollars, isOpen, progress, shortDate, timeAgo, type EmailState, type Records,
+  capitalize, describeRules, dollars, isOpen, isOverLimit, progress, shortDate, timeAgo, type EmailState, type Records,
 } from "./api";
 import Prose from "./prose";
 import Status from "./status";
@@ -14,7 +14,7 @@ type Props = {
   onSelect: (id: number) => void;
   busy: boolean;
   canRun: boolean;
-  act: (path: string, method: string) => void;
+  act: (path: string, method: string, body?: unknown) => void;
 };
 
 /** Three columns: the emails, the one selected, and what the agent decided about it. */
@@ -144,16 +144,7 @@ function Decision({ item, records, busy, canRun, act }: Omit<Props, "items" | "s
         )}
       </div>
 
-      {proposal?.status === "pending" && (
-        <footer>
-          <button className="primary" disabled={busy} onClick={() => act(`/proposals/${proposal.id}/approve`, "POST")}>
-            {proposal.refund_cents > 0 ? `Approve refund ${dollars(proposal.refund_cents)}` : "Approve reply"}
-          </button>
-          {/* The backend has no edit or reject endpoint yet. */}
-          <button className="ghost-button" disabled title="Not available yet">Edit</button>
-          <button className="ghost-button" disabled title="Not available yet">Reject</button>
-        </footer>
-      )}
+      {proposal?.status === "pending" && <Review key={proposal.id} item={item} proposal={proposal} busy={busy} act={act} />}
       {proposal?.reply_status === "failed" && (
         <footer>
           <button disabled={busy} onClick={() => act(`/proposals/${proposal.id}/resend`, "POST")}>Send reply again</button>
@@ -167,5 +158,51 @@ function Decision({ item, records, busy, canRun, act }: Omit<Props, "items" | "s
         </footer>
       )}
     </section>
+  );
+}
+
+/** Approve or reject. Going over the limit, and rejecting, each take a second step. */
+function Review({ item, proposal, busy, act }: {
+  item: EmailState; proposal: NonNullable<EmailState["proposal"]>; busy: boolean; act: Props["act"];
+}) {
+  const [step, setStep] = useState<"choose" | "override" | "reject">("choose");
+  const [note, setNote] = useState("");
+  const amount = dollars(proposal.refund_cents);
+  const approve = (override: boolean) => act(`/proposals/${proposal.id}/approve`, "POST", { override });
+  const back = <button className="ghost-button" disabled={busy} onClick={() => setStep("choose")}>Cancel</button>;
+
+  if (step === "override") {
+    return (
+      <footer>
+        <p>{amount} is over your {dollars(item.run!.max_refund_cents)} limit. Refund it anyway? The override is recorded.</p>
+        <button className="primary" disabled={busy} onClick={() => approve(true)}>Override and refund {amount}</button>
+        {back}
+      </footer>
+    );
+  }
+  if (step === "reject") {
+    return (
+      <footer>
+        <label>
+          Note for the agent (optional)
+          <input value={note} maxLength={1000} autoFocus disabled={busy} onChange={(e) => setNote(e.target.value)} />
+        </label>
+        <button className="danger" disabled={busy}
+          onClick={() => act(`/proposals/${proposal.id}/reject`, "POST", { note })}>
+          Reject and draft a new reply
+        </button>
+        {back}
+      </footer>
+    );
+  }
+  return (
+    <footer>
+      {isOverLimit(item)
+        ? <button className="primary" disabled={busy} onClick={() => setStep("override")}>Override limit…</button>
+        : <button className="primary" disabled={busy} onClick={() => approve(false)}>
+            {proposal.refund_cents > 0 ? `Approve refund ${amount}` : "Approve reply"}
+          </button>}
+      <button disabled={busy} onClick={() => setStep("reject")}>Reject…</button>
+    </footer>
   );
 }
