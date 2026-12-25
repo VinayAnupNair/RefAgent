@@ -10,6 +10,7 @@ DB_PATH = Path(__file__).parent / "refagent.db"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS orders (
     id TEXT PRIMARY KEY,
+    source TEXT NOT NULL DEFAULT 'gmail',         -- demo | gmail: the mailbox it belongs to
     customer_name TEXT NOT NULL,
     customer_email TEXT NOT NULL,
     item TEXT NOT NULL,
@@ -18,9 +19,10 @@ CREATE TABLE IF NOT EXISTS orders (
     status TEXT NOT NULL DEFAULT 'delivered',      -- delivered | refunded
     refunded_cents INTEGER NOT NULL DEFAULT 0
 );
--- One row per Gmail thread.
+-- One row per email thread. Demo threads have made-up ids starting with 'demo-'.
 CREATE TABLE IF NOT EXISTS conversations (
     id INTEGER PRIMARY KEY,
+    source TEXT NOT NULL DEFAULT 'gmail',
     gmail_thread_id TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -37,15 +39,14 @@ CREATE TABLE IF NOT EXISTS emails (
     subject TEXT NOT NULL,
     body TEXT NOT NULL,
     received_at TEXT NOT NULL,                     -- for 'out', when it was sent
-    skipped_reason TEXT                            -- set when the agent must not answer it
+    skipped_reason TEXT,                           -- set when the agent must not answer it
+    proposal_id INTEGER REFERENCES proposals(id)   -- for 'out', the proposal it carried out
 );
--- The user's current refund rules: a single row, copied onto each run when a worker starts it.
+-- What the user can set: a single row. The refund window is copied onto each run when it starts.
 CREATE TABLE IF NOT EXISTS settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    auto_approve_cents INTEGER NOT NULL DEFAULT 5000,   -- up to this: no human needed
-    max_refund_cents INTEGER NOT NULL DEFAULT 20000,    -- above this: a human must override
     refund_window_days INTEGER NOT NULL DEFAULT 30,
-    full_autonomy INTEGER NOT NULL DEFAULT 0            -- 1: nothing waits for a human
+    gmail_enabled INTEGER NOT NULL DEFAULT 0            -- 0: Gmail is never read or used to send
 );
 INSERT OR IGNORE INTO settings (id) VALUES (1);
 -- The start/stop switch. While it's off, mail still arrives but waits as 'queued'.
@@ -61,10 +62,9 @@ CREATE TABLE IF NOT EXISTS runs (
     status TEXT NOT NULL DEFAULT 'running',        -- queued | running | completed | failed
     summary TEXT,                                  -- agent's closing text, or the error
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    auto_approve_cents INTEGER NOT NULL DEFAULT 0, -- the rules this run used
-    max_refund_cents INTEGER NOT NULL DEFAULT 20000,
+    auto_approve_cents INTEGER NOT NULL DEFAULT 0, -- the limit the agent had earned when it started
     refund_window_days INTEGER NOT NULL DEFAULT 30,
-    full_autonomy INTEGER NOT NULL DEFAULT 0
+    agent_version TEXT                             -- model, prompt and tools, hashed
 );
 -- Every tool call, its result, and the agent's stated reason.
 CREATE TABLE IF NOT EXISTS tool_calls (
@@ -92,11 +92,30 @@ CREATE TABLE IF NOT EXISTS proposals (
     approved_by TEXT,                              -- auto | human
     reply_status TEXT,                             -- sending | sent | failed, once approved
     reply_error TEXT,
-    overridden INTEGER NOT NULL DEFAULT 0,         -- 1: a human approved it over the hard limit
     rejected_at TEXT,
     reject_note TEXT,
+    reject_reason TEXT,                            -- agent_mistake | business
+    reply_kind TEXT,                               -- question | answer | decline; NULL for a refund
+    hold_reason TEXT,                              -- why a person has to look at it
+    check_ok INTEGER,                              -- the second check; NULL if it didn't run
+    check_reason TEXT,
+    original_reply TEXT,                           -- the agent's version, if a person edited it
+    original_refund_cents INTEGER,
     CHECK ((order_id IS NULL) = (refund_cents = 0))
 );
+-- Every change to the trust score. The score is the start value plus these points.
+CREATE TABLE IF NOT EXISTS score_events (
+    id INTEGER PRIMARY KEY,
+    source TEXT NOT NULL,                          -- demo | gmail
+    agent_version TEXT NOT NULL,
+    proposal_id INTEGER REFERENCES proposals(id),  -- NULL for a reset
+    basis TEXT NOT NULL,                           -- decision | follow_up | reset
+    kind TEXT NOT NULL,                            -- a key of policy.POINTS, or reset
+    points INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+-- A proposal is scored once per basis, however often someone clicks.
+CREATE UNIQUE INDEX IF NOT EXISTS one_score_per_basis ON score_events(proposal_id, basis);
 -- The database itself blocks two open runs, or two pending proposals, for one email.
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_run
     ON runs(email_id) WHERE status IN ('queued', 'running');
@@ -104,7 +123,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_pending_proposal
     ON proposals(email_id) WHERE status = 'pending';
 """
 
-# Every address in DEMO_CUSTOMER_EMAILS gets these: item, price in cents, days since delivery.
+# For Gmail, every address in DEMO_CUSTOMER_EMAILS gets these: item, price in cents, days since delivery.
 DEMO_ORDERS = [
     ("Braided USB-C Cable", 1999, 4),
     ("Glide Wireless Mouse", 3499, 7),
@@ -126,9 +145,20 @@ DEMO_ORDERS = [
 
 # Columns added since the first Gmail version, for databases created before them.
 ADDED_COLUMNS = [
-    ("proposals", "overridden", "INTEGER NOT NULL DEFAULT 0"),
+    ("orders", "source", "TEXT NOT NULL DEFAULT 'gmail'"),
+    ("conversations", "source", "TEXT NOT NULL DEFAULT 'gmail'"),
+    ("emails", "proposal_id", "INTEGER REFERENCES proposals(id)"),
+    ("settings", "gmail_enabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("runs", "agent_version", "TEXT"),
     ("proposals", "rejected_at", "TEXT"),
     ("proposals", "reject_note", "TEXT"),
+    ("proposals", "reject_reason", "TEXT"),
+    ("proposals", "reply_kind", "TEXT"),
+    ("proposals", "hold_reason", "TEXT"),
+    ("proposals", "check_ok", "INTEGER"),
+    ("proposals", "check_reason", "TEXT"),
+    ("proposals", "original_reply", "TEXT"),
+    ("proposals", "original_refund_cents", "INTEGER"),
 ]
 
 
@@ -161,7 +191,12 @@ def init_db():
             "'The server stopped while sending. Check the thread in Gmail before you retry' "
             "WHERE reply_status = 'sending'"
         )
-        seed_orders(conn)
+        if gmail_enabled(conn):
+            seed_orders(conn)
+
+
+def gmail_enabled(conn) -> bool:
+    return bool(conn.execute("SELECT gmail_enabled FROM settings").fetchone()[0])
 
 
 def demo_customers() -> list[str]:
@@ -175,7 +210,7 @@ def seed_orders(conn):
         return (date.today() - timedelta(days=days)).isoformat()
 
     for address in demo_customers():
-        if conn.execute("SELECT 1 FROM orders WHERE customer_email = ?", (address,)).fetchone():
+        if conn.execute("SELECT 1 FROM orders WHERE customer_email = ? AND source = 'gmail'", (address,)).fetchone():
             continue
         last = conn.execute("SELECT MAX(CAST(id AS INTEGER)) FROM orders").fetchone()[0]
         start = max(last or 0, 2000) + 1

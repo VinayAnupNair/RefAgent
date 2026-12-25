@@ -1,4 +1,4 @@
-import { capitalize, daysSince, dollars, type EmailState, type Order, type ToolCall } from "./api";
+import { capitalize, daysSince, dollars, shortDollars, type EmailState, type Order, type ToolCall } from "./api";
 
 /** The agent's decision, condensed for scanning. Built only from the stored run; nothing is re-decided here. */
 export type Verdict = {
@@ -28,6 +28,9 @@ export function getVerdict({ email, run, proposal, order }: EmailState, calls: T
   const empty = { details: [], next: null };
   if (!run) return { ...empty, title: "Not reviewed yet", reason: "The agent hasn't looked at this email." };
   if (run.status === "queued") return { ...empty, title: "Waiting in the queue", reason: "The agent hasn't started on it yet." };
+  if (run.status === "running" && proposal) {
+    return { ...empty, title: "Second check in progress", reason: "Another look at the agent's proposal before it goes out." };
+  }
   if (run.status === "running") return { ...empty, title: "Review in progress", reason: "The agent is working on this email." };
 
   const note = run.summary ?? "";
@@ -45,37 +48,37 @@ export function getVerdict({ email, run, proposal, order }: EmailState, calls: T
     });
   }
 
-  const next = proposal?.status === "pending" ? "Approve to send the reply below by email."
+  const demo = email.source === "demo";
+  const check = proposal?.check_reason ? [{ label: "Second check", value: proposal.check_reason }] : [];
+  const next = proposal?.status === "pending"
+      ? demo ? "Approve to answer with the reply below. Demo replies are saved, not emailed." : "Approve to send the reply below by email."
     : proposal?.reply_status === "failed" ? `The reply wasn't sent. ${proposal.reply_error}.`
     : proposal?.reply_status === "sending" ? "The reply is being sent."
+    : demo ? "Nothing left to do. The demo reply was saved in the conversation."
     : "Nothing left to do. The reply was sent in the same Gmail thread.";
 
   if (proposal && proposal.refund_cents === 0) {
     const title = proposal.status === "pending" ? "Reply proposed" : proposal.reply_status === "sent" ? "Reply sent" : "Reply approved";
-    return { title, reason: "No refund, only a reply to the customer.",
-      details: [...details, { label: "Why", value: proposal.reason }], next };
+    return { title, reason: proposal.status === "pending" && proposal.hold_reason
+        ? `${proposal.hold_reason.replace(/\.$/, "")}.` : "No refund, only a reply to the customer.",
+      details: [...details, { label: "Why", value: proposal.reason }, ...check], next };
   }
 
   if (proposal) {
     const amount = dollars(proposal.refund_cents);
     const share = proposal.refund_cents === order?.price_cents ? "Full price paid" : `Part of the ${dollars(order?.price_cents ?? 0)} paid`;
-    const limit = dollars(run.auto_approve_cents);
+    const limit = shortDollars(run.auto_approve_cents);
     const pending = proposal.status === "pending";
-    const over = proposal.refund_cents > run.max_refund_cents;
-    const hard = dollars(run.max_refund_cents);
-    const how = pending ? (over ? `above your ${hard} limit` : `above the ${limit} automatic limit`)
-      : proposal.overridden ? `approved by you over the ${hard} limit`
-      : proposal.approved_by === "human" ? "approved by you"
-      : run.full_autonomy ? "approved under full autonomy"
+    const how = pending ? ""
+      : proposal.approved_by === "human" ? `${proposal.original_reply ? "edited and " : ""}approved by you`
       : `within the ${limit} automatic limit`;
-    details.push({ label: "Why", value: proposal.reason });
+    details.push({ label: "Why", value: proposal.reason }, ...check);
     return {
       title: `${pending ? "Refund" : "Refunded"} ${amount}`,
-      reason: `${share}, ${how}.`,
+      reason: how ? `${share}, ${how}.` : `${share}. ${(proposal.hold_reason ?? "It needs your approval").replace(/\.$/, "")}.`,
       details,
       next: pending
-        ? over ? "Override the limit to refund the customer, or reject it and the agent will draft a decline."
-        : "Approve to record the refund and email the reply below. The refund itself is simulated."
+        ? `Approve to record the refund and ${demo ? "save" : "email"} the reply below. The refund itself is simulated.`
         : next,
     };
   }
@@ -88,8 +91,6 @@ export function getVerdict({ email, run, proposal, order }: EmailState, calls: T
   const sentence = (text: string) => (/[.!?]$/.test(text) ? text : `${text}.`);
   const reason = !seen && lookupError ? sentence(lookupError)
     : problem ? sentence(problem)
-    : seen && seen.price_cents > run.max_refund_cents
-      ? `Full refund would be ${dollars(seen.price_cents)}, above the ${dollars(run.max_refund_cents)} limit.`
     : refused?.includes("already waiting") ? sentence(refused)
     : opening;
   const why = labelled(note, /why|reason|policy|limit|amount/i) ?? plain(lines(note)[0] ?? "");

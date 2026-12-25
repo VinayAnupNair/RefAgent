@@ -1,4 +1,4 @@
-"""Tests run on a temporary database and a stand-in for Gmail. Nothing reaches the network."""
+"""Tests run on a temporary database, with stand-ins for Gmail and the second check. Nothing reaches the network."""
 import base64
 import email
 import email.policy
@@ -10,10 +10,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+import agent  # noqa: E402
 import db  # noqa: E402
 import gmail  # noqa: E402
 import inbox  # noqa: E402
 import main  # noqa: E402
+import trust  # noqa: E402
 import worker  # noqa: E402
 
 SUPPORT = "support@example.com"
@@ -105,7 +107,11 @@ def box(tmp_path, monkeypatch):
     fake.submitted = []
     monkeypatch.setattr(worker, "submit", fake.submitted.extend)
     monkeypatch.setattr(gmail, "_other_mail", set())
+    monkeypatch.setattr(agent, "check", lambda *args: (True, "Looks right"))
     db.init_db()
+    with db.connect() as conn:
+        conn.execute("UPDATE settings SET gmail_enabled = 1")
+        db.seed_orders(conn)
     return fake
 
 
@@ -116,7 +122,7 @@ def api(box):
 
 
 @pytest.fixture
-def rows():
+def rows(box):
     def query(sql, *args):
         with db.connect() as conn:
             return [dict(r) for r in conn.execute(sql, args)]
@@ -126,9 +132,7 @@ def rows():
 @pytest.fixture
 def propose(box, rows):
     """Deliver an email and act as the agent proposing something for it."""
-    import agent
-
-    def run(cents=0, order_id=None, **mail):
+    def run(cents=0, order_id=None, kind="answer", **mail):
         box.deliver(**mail)
         inbox.poll()
         email_row = rows("SELECT * FROM emails WHERE direction = 'in' ORDER BY id DESC LIMIT 1")[0]
@@ -137,9 +141,39 @@ def propose(box, rows):
         args = {"reason": "test", "reply": "Hi Pat,\n\nThanks.\n\nSupport Team"}
         if cents:
             args.update(order_id=order_id, refund_cents=cents)
+        else:
+            args["kind"] = kind
         result, is_error = agent.run_tool(run_id, email_row, "propose_refund" if cents else "propose_reply", args)
         assert not is_error, result
         with db.connect() as conn:
             conn.execute("UPDATE runs SET status = 'completed' WHERE id = ?", (run_id,))
         return run_id, result["proposal_id"]
+    return run
+
+
+@pytest.fixture
+def finish(rows):
+    """What happens after the agent's proposal: hold it, or check it and carry it out."""
+    def run(run_id, proposal_id):
+        email_row = rows("SELECT * FROM emails WHERE id = (SELECT email_id FROM runs WHERE id = ?)", run_id)[0]
+        return agent.finish(run_id, email_row, proposal_id)
+    return run
+
+
+@pytest.fixture
+def set_score(box):
+    """Give the agent a score, as if people had judged its work."""
+    def run(score, source="gmail"):
+        with db.connect() as conn:
+            now = trust.get_score(conn, source, agent.AGENT_VERSION)
+            conn.execute("INSERT INTO score_events (source, agent_version, basis, kind, points) "
+                         "VALUES (?, ?, 'reset', 'reset', ?)", (source, agent.AGENT_VERSION, score - now))
+    return run
+
+
+@pytest.fixture
+def score(box):
+    def run(source="gmail"):
+        with db.connect() as conn:
+            return trust.get_score(conn, source, agent.AGENT_VERSION)
     return run

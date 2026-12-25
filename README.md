@@ -1,15 +1,15 @@
 # RefAgent
 
-An AI agent that works a real Gmail support inbox. It looks up orders, checks the refund policy and
-proposes what to do; a human approves anything risky. Emails are real, refunds are simulated.
+An AI agent that answers customer support email. It looks up orders, checks the refund policy and
+proposes what to do. It starts out refunding up to $50 alone; you review the rest, and each decision moves
+a trust score that raises or lowers that limit. Refunds are simulated.
+
+Mail comes from a built-in demo mailbox: 60 made-up emails you can send, and reset, as often as you like. A real
+Gmail inbox can be connected too.
 
 ## Setup (first time only)
 
-You need Python, Node.js, an [Anthropic API key](https://platform.claude.com), and a **new Gmail account
-used only for this demo**. The agent reads and answers mail in that inbox, so never use a personal
-account.
-
-### 1. Install
+You need Python, Node.js and an [Anthropic API key](https://platform.claude.com).
 
 From the repo root, in PowerShell:
 
@@ -21,7 +21,38 @@ cd frontend
 npm install
 ```
 
-### 2. Get Gmail access
+Then put your key in `.env` as `ANTHROPIC_API_KEY`.
+
+## Run it
+
+Backend, from the repo root:
+
+```powershell
+cd backend
+..\.venv\Scripts\python -m uvicorn main:app --reload
+```
+
+Frontend, in a second terminal, from the repo root:
+
+```powershell
+cd frontend
+npm run dev
+```
+
+Open http://localhost:3000 and click **Send 10 demo emails**. The emails are made up, but the agent is real, so
+each one uses your Claude API credit. Some customers write back after they get a reply.
+
+The **Rules** page shows the trust score and what changed it. To start over, click **Reset demo** there.
+
+- Restart the backend after changing `.env`; `--reload` only watches Python files.
+- Keep the backend on port 8000. The frontend expects it there, unless you set `NEXT_PUBLIC_API_URL`.
+
+## Connect Gmail (optional)
+
+You need a **new Gmail account used only for this**. The agent reads and answers mail in that inbox with real emails,
+so never use a personal account.
+
+### 1. Get Gmail access
 
 Use a browser window where you're signed in to the demo account.
 
@@ -34,39 +65,22 @@ Use a browser window where you're signed in to the demo account.
 5. Go to **Clients**, click **Create client**, choose **Desktop app**, and create it.
 6. Download the JSON file and save it as `backend\credentials.json`.
 
-### 3. Fill in `.env`
+### 2. Fill in `.env`
 
-- `ANTHROPIC_API_KEY`: your key.
 - `SUPPORT_EMAIL`: the demo Gmail address. Signing in to any other account is refused.
 - `DEMO_CUSTOMER_EMAILS`: the addresses you'll write from, separated by commas. Each gets 15 orders.
 
-## Run it
+### 3. Turn it on
 
-Backend, from the repo root:
+Restart the backend, open the **Rules** page and click **Turn on Gmail**, then **Connect Gmail**. Choose the demo
+account. Google warns that it hasn't verified the app, because it's your own; continue and allow access.
 
-```powershell
-cd backend
-..\.venv\Scripts\python -m uvicorn main:app --reload
-```
+Send an email to that address **with "RefAgent" in the subject**, and it appears within about 20 seconds. All other
+mail in the inbox is left alone. Order numbers to write about are on the **Data** page.
 
-The first time, a Google sign-in page opens. Choose the demo account. Google warns that it hasn't verified
-the app, because it's your own; continue and allow access.
-
-Frontend, in a second terminal, from the repo root:
-
-```powershell
-cd frontend
-npm run dev
-```
-
-Open http://localhost:3000. Order numbers to write about are on the **Data** page. Send an email
-to the demo address **with "RefAgent" in the subject**, and it appears within about 20 seconds. All other mail
-in that inbox is left alone.
-
-- Restart the backend after changing `.env`; `--reload` only watches Python files.
+- Gmail has its own trust score, so trust earned on demo emails doesn't apply to real customers.
 - While the Google app is in testing, the sign-in expires after 7 days. The dashboard then shows
   "Gmail disconnected"; click **Connect Gmail**.
-- Keep the backend on port 8000. The frontend expects it there, unless you set `NEXT_PUBLIC_API_URL`.
 
 ## Tests
 

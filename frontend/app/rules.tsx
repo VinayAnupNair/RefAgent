@@ -1,144 +1,209 @@
 import { useState, type FormEvent } from "react";
-import { daysSince, dollars, type Limits, type Order } from "./api";
-
-export type RulesForm = { auto: string; max: string; days: string };
-
-export const toForm = (l: Limits): RulesForm => ({
-  auto: (l.auto_approve_cents / 100).toFixed(2),
-  max: (l.max_refund_cents / 100).toFixed(2),
-  days: String(l.refund_window_days),
-});
-
-const toLimits = (f: RulesForm, full_autonomy: boolean): Limits => ({
-  auto_approve_cents: Math.round(Number(f.auto) * 100),
-  max_refund_cents: Math.round(Number(f.max) * 100),
-  refund_window_days: Number(f.days),
-  full_autonomy,
-});
+import {
+  daysSince, dollars, shortDollars, timeAgo, type DemoStatus, type GmailStatus, type Mailbox, type Order,
+  type ScoreEvent, type Trust,
+} from "./api";
 
 type Props = {
-  stored: Limits; // what the backend has now
-  form: RulesForm;
-  onEdit: (form: RulesForm) => void;
+  days: string; // the refund window as typed
+  onEdit: (days: string) => void;
   dirty: boolean;
+  save: () => Promise<void>;
   orders: Order[];
+  trust: Record<Mailbox, Trust>;
+  demo: DemoStatus;
+  gmail: GmailStatus;
   busy: boolean;
-  save: (limits: Limits, resetForm: boolean) => Promise<void>;
+  act: (path: string, method: string, body?: unknown) => void;
+  openEmail: (id: number) => void;
 };
 
-export default function Rules({ stored, form, onEdit, dirty, orders, busy, save }: Props) {
-  const [confirming, setConfirming] = useState(false);
-  const autonomous = stored.full_autonomy;
-  const limits = toLimits(form, autonomous);
-  const crossed = limits.auto_approve_cents > limits.max_refund_cents;
+/** What the agent may do alone and why, and where its mail comes from. */
+export default function Rules({ days, onEdit, dirty, save, orders, trust, demo, gmail, busy, act, openEmail }: Props) {
+  const [picked, setPicked] = useState<Mailbox>(gmail.enabled ? "gmail" : "demo");
+  const mailbox = gmail.enabled ? picked : "demo";
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    save(limits, true);
+    save();
   }
-
-  // Applies at once and leaves any unsaved edits to the limits alone.
-  async function setAutonomy(on: boolean) {
-    await save({ ...stored, full_autonomy: on }, false);
-    setConfirming(false);
-  }
-
-  const field = (key: keyof RulesForm, label: string, max: string, step: string, off = false) => (
-    <label>
-      {label}
-      <input type="number" min="0" max={max} step={step} required disabled={busy || off}
-        value={form[key]} onChange={(e) => onEdit({ ...form, [key]: e.target.value })} />
-    </label>
-  );
 
   return (
     <div className="rules-view">
       <section className="panel">
-        <form className="scroll" onSubmit={submit}>
-          <h2>Refund rules</h2>
-          <p className="muted">Changes apply to every email the agent hasn&apos;t started, including queued ones.</p>
-          {field("auto", "Approve automatically up to ($)", "1000000", "0.01", autonomous)}
-          {field("max", "Needs an override above ($)", "1000000", "0.01")}
-          {field("days", "Days since delivery allowed", "3650", "1")}
-          {crossed && <p className="error" role="alert">The automatic limit can&apos;t be higher than the override limit.</p>}
-          <button className="primary" disabled={busy || !dirty || crossed}>{dirty ? "Save rules" : "Rules saved"}</button>
-        </form>
+        <div className="scroll">
+          <form onSubmit={submit}>
+            <h2>Refund rules</h2>
+            <p className="muted">
+              No refund can be more than the price paid, and each order is refunded once. Changes apply to every email
+              the agent hasn&apos;t started.
+            </p>
+            <label>
+              Days since delivery allowed
+              <input type="number" min="0" max="3650" step="1" required disabled={busy} value={days}
+                onChange={(e) => onEdit(e.target.value)} />
+            </label>
+            <button className="primary" disabled={busy || !dirty}>{dirty ? "Save rules" : "Rules saved"}</button>
+          </form>
+          <Demo demo={demo} busy={busy} act={act} />
+          <div className="block">
+            <h2><i className={`dot ${!gmail.enabled ? "gray" : gmail.connected ? "green" : "red"}`} />Gmail</h2>
+            <p className="muted">
+              {!gmail.enabled ? "Off. Nothing is read from or sent to Gmail. Your sign-in is kept."
+                : gmail.connected ? `Connected to ${gmail.support_email}. Replies there are real emails.`
+                : gmail.problem}
+            </p>
+            <div className="actions">
+              <button disabled={busy} onClick={() => act("/gmail", "PUT", { enabled: !gmail.enabled })}>
+                {gmail.enabled ? "Turn off Gmail" : "Turn on Gmail"}
+              </button>
+            </div>
+          </div>
+        </div>
       </section>
 
-      <Preview limits={limits} orders={orders} />
-
-      <section className="panel autonomy">
+      <section className="panel">
         <div className="scroll">
-          {autonomous ? (
-            <>
-              <h2><i className="dot red" />Full autonomy is on</h2>
-              <p>The agent refunds up to {dollars(stored.max_refund_cents)} and replies to customers without asking you.</p>
-              <button className="danger" disabled={busy} onClick={() => setAutonomy(false)}>Turn off full autonomy</button>
-            </>
-          ) : confirming ? (
-            <div role="alert">
-              <h2><i className="dot red" />Let the agent act without you?</h2>
-              <p>
-                Every refund up to {dollars(stored.max_refund_cents)} will be approved, and its reply sent, before you
-                see it. The agent can be wrong, or be misled by what a customer writes. Your override limit and
-                delivery window still apply. Replies are real emails; refunds are simulated.
-              </p>
-              <div className="actions">
-                <button className="danger" disabled={busy} onClick={() => setAutonomy(true)}>Turn on full autonomy</button>
-                <button disabled={busy} onClick={() => setConfirming(false)}>Cancel</button>
-              </div>
+          {gmail.enabled && (
+            <div className="tabs" role="group" aria-label="Mailbox">
+              {(["gmail", "demo"] as const).map((m) => (
+                <button key={m} aria-pressed={mailbox === m} onClick={() => setPicked(m)}>{m === "gmail" ? "Gmail" : "Demo"}</button>
+              ))}
             </div>
-          ) : (
-            <>
-              <h2>Full autonomy</h2>
-              <p className="muted">Let the agent refund and reply without waiting for you, up to your override limit.</p>
-              <button className="danger-outline" disabled={busy} onClick={() => setConfirming(true)}>Full autonomy…</button>
-            </>
           )}
+          <TrustScore key={mailbox} mailbox={mailbox} trust={trust[mailbox]} demo={demo} busy={busy} act={act} openEmail={openEmail} />
+          <Preview limit={trust[mailbox].limit_cents} days={Number(days)} orders={orders.filter((o) => o.source === mailbox)} />
         </div>
       </section>
     </div>
   );
 }
 
-/** Where each sample order would land under the rules on screen, updated while typing. */
-function Preview({ limits, orders }: { limits: Limits; orders: Order[] }) {
-  const { auto_approve_cents: auto, max_refund_cents: max, refund_window_days: days, full_autonomy } = limits;
-  const lane = (o: Order) => {
-    if (daysSince(o.delivered_on) > days) return "reject";
-    return o.price_cents <= (full_autonomy ? max : auto) ? "auto" : "ask";
-  };
+function Demo({ demo, busy, act }: Pick<Props, "demo" | "busy" | "act">) {
+  const [confirming, setConfirming] = useState(false);
+  const left = demo.total - demo.sent;
+  const send = (count: number | null) => act("/demo/send", "POST", { count });
+
+  return (
+    <div className="block">
+      <h2>Demo mailbox</h2>
+      <p className="muted">
+        <span className="num">{demo.sent} of {demo.total}</span> emails sent. The emails are made up, but the agent answers
+        them for real, so each one uses your Claude API credit.
+      </p>
+      {confirming ? (
+        <>
+          <p>Delete all demo emails, runs and decisions, and set the demo score back to 50?</p>
+          <div className="actions">
+            <button className="danger" disabled={busy} onClick={() => { act("/demo/reset", "POST"); setConfirming(false); }}>Reset demo</button>
+            <button className="ghost-button" disabled={busy} onClick={() => setConfirming(false)}>Cancel</button>
+          </div>
+        </>
+      ) : (
+        <div className="actions">
+          <button disabled={busy || left === 0} onClick={() => send(10)}>Send 10</button>
+          <button disabled={busy || left === 0} onClick={() => send(null)}>Send all{left > 0 && ` (${left})`}</button>
+          <button className="danger-outline" disabled={busy} onClick={() => setConfirming(true)}>Reset demo…</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+const KINDS: Record<string, string> = {
+  approved: "Approved", edited_wording: "You edited the wording", edited_amount: "You changed the amount",
+  mistake: "Agent mistake", business: "Rejected for a business reason", earlier_right: "Earlier reply was right",
+  reset: "Score reset",
+};
+const describeEvent = (e: ScoreEvent) =>
+  e.kind === "mistake" && e.basis === "follow_up" ? "Earlier automatic reply was a mistake" : KINDS[e.kind] ?? e.kind;
+const signed = (points: number) => (points > 0 ? `+${points}` : points < 0 ? `−${-points}` : "0");
+
+/** The score, what it allows, and the decisions behind it. */
+function TrustScore({ mailbox, trust, demo, busy, act, openEmail }: {
+  mailbox: Mailbox; trust: Trust; demo: DemoStatus; busy: boolean; act: Props["act"]; openEmail: Props["openEmail"];
+}) {
+  const { score, limit_cents, replies_automatic, reply_score, events, agent_version } = trust;
+  return (
+    <>
+      <div className="line">
+        <h2>Trust score{mailbox === "demo" && <span className="muted"> · Demo</span>}</h2>
+        <button className="ghost-button" disabled={busy || score === 50}
+          onClick={() => act("/trust/reset", "POST", { source: mailbox })}>Reset to 50</button>
+      </div>
+      <p className="muted">
+        One point lets the agent refund one dollar without asking. Your decisions move it, and there is no upper limit.
+        A changed model or prompt starts again at 50.
+      </p>
+      <dl className="stats">
+        <div><dt>Score</dt><dd className="num">{score}</dd></div>
+        <div><dt>Refunds automatically</dt><dd className="num">up to {shortDollars(limit_cents)}</dd></div>
+        <div><dt>Other replies</dt><dd>{replies_automatic ? "Automatic" : `Reviewed until ${reply_score}`}</dd></div>
+        {mailbox === "demo" && (
+          <div>
+            <dt>First answer as expected</dt>
+            <dd className="num">{demo.judged > 0 ? `${demo.matched} of ${demo.judged}` : "No answers yet"}</dd>
+          </div>
+        )}
+      </dl>
+      <h3>Recent changes</h3>
+      {events.length === 0 && <p className="muted">None yet. Approve, edit or reject a proposal to move the score.</p>}
+      {events.length > 0 && (
+        <ul className="events">
+          {events.map((e) => (
+            <li key={e.id} className="line">
+              <span className={`num points ${e.points < 0 ? "error" : "muted"}`}>{signed(e.points)}</span>
+              <span className="what">
+                {describeEvent(e)}
+                {e.email_id !== null && <>: <button className="link" onClick={() => openEmail(e.email_id!)}>{e.subject}</button></>}
+              </span>
+              <span className="num muted small">{timeAgo(e.created_at)}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="faint">Agent version <span className="mono">{agent_version}</span></p>
+    </>
+  );
+}
+
+/** Where each order would land at the current score, updated while the window is typed. */
+function Preview({ limit, days, orders }: { limit: number; days: number; orders: Order[] }) {
+  const lane = (o: Order) =>
+    daysSince(o.delivered_on) > days ? "reject" : o.price_cents <= limit ? "auto" : "ask";
   const lanes = [
-    { key: "auto", tone: "green", title: "Automatic", range: `Up to ${dollars(full_autonomy ? max : auto)}` },
-    { key: "ask", tone: "amber", title: "Needs approval",
-      range: `Over ${dollars(full_autonomy ? max : auto)}, with an override above ${dollars(max)}` },
+    { key: "auto", tone: "green", title: "Automatic", range: `Up to ${shortDollars(limit)}` },
+    { key: "ask", tone: "amber", title: "Needs approval", range: `Over ${shortDollars(limit)}` },
     { key: "reject", tone: "gray", title: "Declined", range: `More than ${days} days after delivery` },
   ];
   const open = orders.filter((o) => o.status === "delivered");
 
   return (
-    <section className="panel preview">
-      <div className="scroll">
-        <h2>What these rules would do</h2>
-        <p className="muted">
-          Each order not yet refunded, if its customer asked for the full price back. The agent also checks that
-          the item is defective.
-        </p>
-        <div className="lanes">
-          {lanes.map(({ key, tone, title, range }) => (
+    <details className="preview">
+      <summary>
+        What this means for the {open.length} orders not yet refunded
+      </summary>
+      <p className="muted">
+        If each customer reported a defect and asked for the full price back. An automatic refund also has to pass the
+        second check.
+      </p>
+      <div className="lanes">
+        {lanes.map(({ key, tone, title, range }) => {
+          const inLane = open.filter((o) => lane(o) === key);
+          return (
             <div key={key} className="lane">
-              <h4><i className={`dot ${tone}`} />{title}</h4>
+              <h4><i className={`dot ${tone}`} />{title} <span className="num muted">{inLane.length}</span></h4>
               <p className="muted small">{range}</p>
-              {open.filter((o) => lane(o) === key).map((o) => (
+              {inLane.map((o) => (
                 <div className="chip" key={o.id}>
                   <span className="line"><span>{o.item}</span><span className="num">{dollars(o.price_cents)}</span></span>
                   <span className="muted small">{daysSince(o.delivered_on)} days ago</span>
                 </div>
               ))}
             </div>
-          ))}
-        </div>
+          );
+        })}
       </div>
-    </section>
+    </details>
   );
 }

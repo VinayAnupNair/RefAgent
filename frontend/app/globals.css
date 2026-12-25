@@ -85,7 +85,7 @@ button:disabled { opacity: 0.45; cursor: default; }
 .icon { display: grid; place-content: center; width: 28px; height: 28px; padding: 0; border: 0; color: var(--muted); }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 label { display: block; margin-top: 16px; color: var(--muted); font-size: 12px; }
-input {
+input, textarea {
   display: block;
   width: 100%;
   height: 32px;
@@ -99,8 +99,9 @@ input {
   font-size: 13px;
   transition: border-color 120ms;
 }
-input:hover:enabled { border-color: var(--faint); }
-input:disabled { opacity: 0.45; }
+textarea { height: auto; padding: 8px 10px; line-height: 1.5; resize: vertical; }
+input:hover:enabled, textarea:hover:enabled { border-color: var(--faint); }
+input:disabled, textarea:disabled { opacity: 0.45; }
 
 /* Shell: fills the window, columns split by hairlines, only columns scroll */
 .shell { display: grid; grid-template: 48px minmax(0, 1fr) / 200px minmax(0, 1fr); height: 100dvh; }
@@ -133,11 +134,11 @@ main > .banner { flex: none; }
 .queue-view { grid-template: minmax(0, 1fr) / 360px minmax(0, 1fr) 400px; }
 .activity-view { grid-template: minmax(0, 1fr) / 360px minmax(0, 1fr); }
 .data-view { grid-template-rows: auto minmax(0, 1fr); }
-.rules-view { grid-template: minmax(0, 1fr) auto / 360px minmax(0, 1fr); }
+.rules-view { grid-template: minmax(0, 1fr) / 360px minmax(0, 1fr); }
 .panel { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
-.queue-view > * + *, .activity-view > * + *, .rules-view > .preview { border-left: 1px solid var(--line); }
-.data-view > * + *, .rules-view > .autonomy { border-top: 1px solid var(--line); }
-.panel.empty { display: grid; place-content: center; color: var(--muted); }
+.queue-view > * + *, .activity-view > * + *, .rules-view > * + * { border-left: 1px solid var(--line); }
+.data-view > * + * { border-top: 1px solid var(--line); }
+.panel.empty { display: grid; gap: 12px; place-content: center; justify-items: center; color: var(--muted); }
 .panel-head { display: flex; flex: none; align-items: center; justify-content: space-between; height: 48px; padding: 0 16px; border-bottom: 1px solid var(--line); }
 .panel footer { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--line); }
 .panel footer .primary, .panel footer .danger { flex: 1; }
@@ -209,8 +210,25 @@ form .error { margin-top: 12px; }
 .lane { padding: 12px; }
 .lane + .lane { border-left: 1px solid var(--line); }
 .chip { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
-.autonomy { grid-column: 1 / -1; }
-.autonomy p { max-width: 90ch; margin: 4px 0 12px; }
+.block { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--line); }
+.block p { margin: 4px 0 12px; }
+.rules-view .tabs { min-height: 32px; margin-bottom: 16px; border-bottom: 1px solid var(--line); }
+.stats { display: flex; flex-wrap: wrap; gap: 16px 40px; margin-top: 20px; }
+.stats dd { margin-top: 4px; font-size: 18px; font-weight: 600; }
+.events li { padding: 8px 0; border-bottom: 1px solid var(--line); }
+.points { flex: none; width: 32px; }
+.what { flex: 1; min-width: 0; }
+.what .link { display: inline; margin: 0; white-space: normal; text-align: left; }
+.preview { margin-top: 24px; }
+.preview summary { color: var(--muted); font-weight: 500; }
+.preview summary::before { content: "+ "; }
+.preview[open] summary::before { content: "− "; }
+.preview p { margin-top: 8px; }
+
+/* Judging an earlier automatic reply */
+.judge { display: flex; flex-basis: 100%; flex-wrap: wrap; gap: 8px; }
+.judge button { flex: 1; }
+.judge button[aria-pressed="true"] { border-color: var(--accent); background: var(--raised); }
 
 /* Loading */
 .ghost { display: grid; gap: 8px; align-content: start; }
@@ -229,7 +247,7 @@ form .error { margin-top: 12px; }
   header { flex-wrap: wrap; padding: 8px 16px; }
   .tabs { flex-wrap: wrap; min-height: 32px; }
   .queue-view, .activity-view, .data-view, .rules-view { display: flex; flex-direction: column; }
-  .queue-view > * + *, .activity-view > * + *, .rules-view > .preview { border-left: 0; border-top: 1px solid var(--line); }
+  .queue-view > * + *, .activity-view > * + *, .rules-view > * + * { border-left: 0; border-top: 1px solid var(--line); }
   .list { max-height: 320px; }
 }
 @media (max-width: 560px) {

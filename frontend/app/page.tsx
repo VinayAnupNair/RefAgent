@@ -3,10 +3,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { Activity as ActivityIcon, Database, Inbox, Moon, Play, SlidersHorizontal, Square, Sun } from "lucide-react";
 import Activity from "./activity";
-import { API, dollars, isOpen, request, shortDollars, type EmailState, type GmailStatus, type Limits, type Records } from "./api";
+import {
+  API, dollars, isOpen, isPending, request, shortDollars, type DemoStatus, type EmailState, type GmailStatus,
+  type Mailbox, type Records, type Settings, type Trust,
+} from "./api";
 import Data from "./data";
 import Queue from "./queue";
-import Rules, { toForm, type RulesForm } from "./rules";
+import Rules from "./rules";
 
 const POLL_MS = 5000;
 const BUSY_POLL_MS = 1500; // while the agent is working
@@ -15,7 +18,6 @@ type View = (typeof VIEWS)[number];
 const ICONS = { Queue: Inbox, Activity: ActivityIcon, Data: Database, Rules: SlidersHorizontal };
 
 const isTodo = ({ run }: EmailState) => !run || run.status === "failed";
-const isPending = ({ proposal }: EmailState) => proposal?.status === "pending";
 const isRefunded = ({ proposal }: EmailState) =>
   proposal?.status === "approved" && proposal.refund_cents > 0;
 
@@ -27,20 +29,23 @@ const FILTERS: { key: string; label: string; test: (item: EmailState) => boolean
     proposal ? proposal.status === "approved" && proposal.refund_cents === 0 : run?.status === "completed" },
 ];
 
-type Loaded = { items: EmailState[]; records: Records; gmail: GmailStatus; running: boolean };
+type Loaded = {
+  items: EmailState[]; records: Records; gmail: GmailStatus; running: boolean;
+  trust: Record<Mailbox, Trust>; demo: DemoStatus;
+};
 
 async function fetchAll(): Promise<Loaded> {
-  const [items, records, gmail, agent] = await Promise.all([
+  const [items, records, gmail, agent, trust, demo] = await Promise.all([
     request<EmailState[]>("/emails"), request<Records>("/records"), request<GmailStatus>("/gmail"),
-    request<{ running: boolean }>("/agent"),
+    request<{ running: boolean }>("/agent"), request<Record<Mailbox, Trust>>("/trust"), request<DemoStatus>("/demo"),
   ]);
-  return { items, records, gmail, running: agent.running };
+  return { items, records, gmail, running: agent.running, trust, demo };
 }
 
 export default function Home() {
   const [data, setData] = useState<Loaded | null>(null);
-  const [limits, setLimits] = useState<Limits | null>(null);
-  const [form, setForm] = useState<RulesForm | null>(null);
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [days, setDays] = useState(""); // the refund window as typed
   const [view, setView] = useState<View>("Queue");
   const [filter, setFilter] = useState("all");
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -61,10 +66,10 @@ export default function Home() {
   }, []);
 
   const load = useCallback(() => perform(async () => {
-    const [loaded, settings] = await Promise.all([fetchAll(), request<Limits>("/settings")]);
+    const [loaded, saved] = await Promise.all([fetchAll(), request<Settings>("/settings")]);
     setData(loaded);
-    setLimits(settings);
-    setForm(toForm(settings));
+    setSettings(saved);
+    setDays(String(saved.refund_window_days));
   }), [perform]);
 
   useEffect(() => {
@@ -76,10 +81,10 @@ export default function Home() {
     setData(await fetchAll());
   });
 
-  const saveLimits = (next: Limits, resetForm: boolean) => perform(async () => {
-    const saved = await request<Limits>("/settings", "PUT", next);
-    setLimits(saved);
-    if (resetForm) setForm(toForm(saved));
+  const saveDays = () => perform(async () => {
+    const saved = await request<Settings>("/settings", "PUT", { refund_window_days: Number(days) });
+    setSettings(saved);
+    setDays(String(saved.refund_window_days));
   });
 
   // Watch for new mail and progress. Paused during an action, so an older poll can't
@@ -110,11 +115,13 @@ export default function Home() {
     };
   }, [loaded, active, busy]);
 
-  if (!data || !limits || !form) return <Skeleton error={error} busy={busy} retry={load} />;
+  if (!data || !settings) return <Skeleton error={error} busy={busy} retry={load} />;
 
-  const { items, records, gmail, running } = data;
-  const saved = toForm(limits);
-  const dirty = form.auto !== saved.auto || form.max !== saved.max || form.days !== saved.days;
+  const { items, records, gmail, running, trust, demo } = data;
+  const dirty = days !== String(settings.refund_window_days);
+  const { score, limit_cents } = trust[gmail.enabled ? "gmail" : "demo"];
+  const left = demo.total - demo.sent;
+  const sendDemo = <button disabled={busy} onClick={() => act("/demo/send", "POST", { count: 10 })}>Send {Math.min(10, left)} demo emails</button>;
   const shown = items.filter(FILTERS.find((f) => f.key === filter)!.test);
   const todo = items.filter(isTodo).length;
   const pending = items.filter(isPending).length;
@@ -143,10 +150,9 @@ export default function Home() {
           })}
         </nav>
         <button className="mode" onClick={() => setView("Rules")}>
-          <i className={`dot ${limits.full_autonomy ? "red" : "green"}`} />
-          {limits.full_autonomy
-            ? `Full autonomy up to ${shortDollars(limits.max_refund_cents)}`
-            : `Approval required over ${shortDollars(limits.auto_approve_cents)}`}
+          <i className="dot green" />
+          <span className="num">Automatic up to {shortDollars(limit_cents)}</span>
+          <span className="num tally" title="Trust score">{score}</span>
         </button>
       </aside>
 
@@ -165,6 +171,7 @@ export default function Home() {
             <i className={`dot ${running ? "green" : "gray"}`} />
             {running ? "Agent running" : `Agent stopped${queued > 0 ? `, ${queued} waiting` : ""}`}
           </span>
+          {left > 0 && sendDemo}
           {todo > 0 && (dirty
             ? <button onClick={() => setView("Rules")}>Save rules to run</button>
             : <button disabled={busy} onClick={() => act("/queue", "POST")}>Run all ({todo})</button>
@@ -179,7 +186,7 @@ export default function Home() {
 
       <main>
         {error && <p className="error banner" role="alert">{error}</p>}
-        {!gmail.connected && (
+        {gmail.enabled && !gmail.connected && (
           <div className="banner" role="alert">
             <span><i className="dot red" /><strong>Gmail disconnected.</strong> {gmail.problem}</span>
             {gmail.can_connect && <a className="button" href={`${API}/gmail/connect`}>Connect Gmail</a>}
@@ -187,9 +194,10 @@ export default function Home() {
         )}
         {view === "Queue" && items.length === 0 && (
           <div className="panel empty">
-            {gmail.connected
-              ? `Send an email with "RefAgent" in the subject to ${gmail.support_email} to see the agent work.`
-              : "Connect Gmail to start receiving customer emails."}
+            <p>{gmail.enabled && gmail.connected
+              ? `Send an email with "RefAgent" in the subject to ${gmail.support_email}, or use the demo mailbox.`
+              : "The mailbox is empty. Send some demo emails to see the agent work."}</p>
+            {left > 0 && <div className="actions">{sendDemo}</div>}
           </div>
         )}
         {view === "Queue" && items.length > 0 && (
@@ -199,8 +207,9 @@ export default function Home() {
         {view === "Activity" && <Activity records={records} />}
         {view === "Data" && <Data records={records} />}
         {view === "Rules" && (
-          <Rules stored={limits} form={form} onEdit={setForm} dirty={dirty} orders={records.orders}
-            busy={busy} save={saveLimits} />
+          <Rules days={days} onEdit={setDays} dirty={dirty} save={saveDays} orders={records.orders} trust={trust}
+            demo={demo} gmail={gmail} busy={busy} act={act}
+            openEmail={(id) => { setSelectedId(id); setFilter("all"); setView("Queue"); }} />
         )}
       </main>
     </div>

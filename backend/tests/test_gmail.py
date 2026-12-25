@@ -45,7 +45,7 @@ def test_follow_up_joins_the_conversation_and_the_agent_sees_the_history(box, ro
     first, second = rows("SELECT * FROM emails ORDER BY id")
     assert first["conversation_id"] == second["conversation_id"]
     assert second["body"] == "It's order 2003"
-    seen = json.loads(agent.describe_email(second))
+    seen = agent.describe_email(second)
     assert seen["earlier_messages"] == [{"from": CUSTOMER, "body": "My lamp is broken"}]
     assert seen["sender_has_orders"] is True
 
@@ -104,11 +104,11 @@ def test_approved_refund_replies_in_the_same_thread(box, api, rows, propose):
     assert len(box.sent) == 1
 
 
-def test_small_refund_is_automatic_but_a_plain_reply_waits(box, rows, propose):
+def test_small_refund_is_automatic_but_a_plain_reply_waits(box, rows, propose, finish):
     run_id, refund = propose(1999, order_priced(rows, 1999))
-    assert agent.finish(run_id, refund) == "Approved automatically"
+    assert finish(run_id, refund) == "Approved automatically"
     run_id, reply = propose()
-    assert agent.finish(run_id, reply) == "Proposal saved for review"
+    assert finish(run_id, reply).startswith("Saved for review")
     assert len(box.sent) == 1
 
 

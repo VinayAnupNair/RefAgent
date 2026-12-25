@@ -4,8 +4,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 import anthropic
 
-from agent import run_agent
+import trust
+from agent import AGENT_VERSION, run_agent
 from db import connect
+from policy import limit_cents
 
 WORKERS = 3
 log = logging.getLogger("uvicorn.error")
@@ -53,21 +55,23 @@ def claim(run_id):
     """Mark a queued run as running and return its email, or None if the agent is stopped
     or another worker already took it.
 
-    The settings are copied now, not when the run was queued, so turning full autonomy
-    off or lowering a limit also covers everything still waiting.
+    The refund window and the earned limit are copied now, not when the run was queued.
+    The limit is a record: actions.py checks the score again before anything goes out.
     """
     with connect() as conn:
-        claimed = conn.execute(
-            "UPDATE runs SET status = 'running', auto_approve_cents = s.auto_approve_cents, "
-            "max_refund_cents = s.max_refund_cents, refund_window_days = s.refund_window_days, "
-            "full_autonomy = s.full_autonomy FROM settings AS s "
-            "WHERE runs.id = ? AND runs.status = 'queued' "
-            "AND (SELECT running FROM agent_switch)", (run_id,)).rowcount
-        if not claimed:
+        conn.execute("BEGIN IMMEDIATE")
+        email = conn.execute(
+            "SELECT emails.*, source FROM emails JOIN runs ON runs.email_id = emails.id "
+            "JOIN conversations ON conversations.id = conversation_id WHERE runs.id = ?", (run_id,)).fetchone()
+        if email is None:  # a reset removed it
             return None
-        return dict(conn.execute(
-            "SELECT emails.* FROM emails JOIN runs ON runs.email_id = emails.id WHERE runs.id = ?",
-            (run_id,)).fetchone())
+        limit = limit_cents(trust.get_score(conn, email["source"], AGENT_VERSION))
+        claimed = conn.execute(
+            "UPDATE runs SET status = 'running', auto_approve_cents = ?, agent_version = ?, "
+            "refund_window_days = s.refund_window_days FROM settings AS s "
+            "WHERE runs.id = ? AND runs.status = 'queued' "
+            "AND (SELECT running FROM agent_switch)", (limit, AGENT_VERSION, run_id)).rowcount
+        return dict(email) if claimed else None
 
 
 def process(run_id):

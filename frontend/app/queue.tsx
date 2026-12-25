@@ -1,6 +1,6 @@
 import { useState } from "react";
 import {
-  capitalize, describeRules, dollars, isOpen, isOverLimit, progress, shortDate, timeAgo, type EmailState, type Records,
+  capitalize, describeRules, dollars, isOpen, isPending, progress, shortDate, timeAgo, type EmailState, type Records,
 } from "./api";
 import Prose from "./prose";
 import Status from "./status";
@@ -38,7 +38,7 @@ export default function Queue({ items, records, selectedId, onSelect, busy, canR
                     </span>
                   </span>
                   <span className="line muted">
-                    <span>{i.email.from_name || i.email.from_email}</span>
+                    <span>{i.email.source === "demo" && "Demo · "}{i.email.from_name || i.email.from_email}</span>
                     <Status label={label} tone={tone} />
                   </span>
                 </button>
@@ -54,14 +54,14 @@ export default function Queue({ items, records, selectedId, onSelect, busy, canR
 }
 
 function Message({ item: { email, thread }, records }: { item: EmailState; records: Records }) {
-  const orders = records.orders.filter((o) => o.customer_email === email.from_email);
+  const orders = records.orders.filter((o) => o.customer_email === email.from_email && o.source === email.source);
   const earlier = thread.filter((m) => m.id < email.id);
   const later = thread.filter((m) => m.id > email.id);
   return (
     <section className="panel" aria-label="Email">
       <div className="scroll">
         <h2 className="subject">{email.subject}</h2>
-        <p className="muted small">{email.from_name && `${email.from_name} · `}{email.from_email} · {timeAgo(email.received_at)}</p>
+        <p className="muted small">{email.source === "demo" && "Demo email · "}{email.from_name && `${email.from_name} · `}{email.from_email} · {timeAgo(email.received_at)}</p>
         <Thread title="Earlier in this conversation" messages={earlier} />
         <p className="letter">{email.body}</p>
         <Thread title="Later in this conversation" messages={later} />
@@ -134,6 +134,13 @@ function Decision({ item, records, busy, canRun, act }: Omit<Props, "items" | "s
         {verdict.next && <div className="callout"><h3>Next step</h3><p>{verdict.next}</p></div>}
 
         {proposal && <><h3>Reply to customer</h3><p className="reply">{proposal.reply}</p></>}
+        {proposal?.original_reply && (
+          <details className="earlier">
+            <summary>The agent&apos;s version, before you edited it</summary>
+            {proposal.original_refund_cents ? <p className="num">Refund {dollars(proposal.original_refund_cents)}</p> : null}
+            <p className="letter">{proposal.original_reply}</p>
+          </details>
+        )}
 
         {run && run.status !== "queued" && (
           <>
@@ -144,7 +151,7 @@ function Decision({ item, records, busy, canRun, act }: Omit<Props, "items" | "s
         )}
       </div>
 
-      {proposal?.status === "pending" && <Review key={proposal.id} item={item} proposal={proposal} busy={busy} act={act} />}
+      {proposal && isPending(item) && <Review key={proposal.id} item={item} proposal={proposal} busy={busy} act={act} />}
       {proposal?.reply_status === "failed" && (
         <footer>
           <button disabled={busy} onClick={() => act(`/proposals/${proposal.id}/resend`, "POST")}>Send reply again</button>
@@ -161,21 +168,57 @@ function Decision({ item, records, busy, canRun, act }: Omit<Props, "items" | "s
   );
 }
 
-/** Approve or reject. Going over the limit, and rejecting, each take a second step. */
+/** Approve, edit or reject. On a follow-up to an automatic reply, that reply is judged first. */
 function Review({ item, proposal, busy, act }: {
   item: EmailState; proposal: NonNullable<EmailState["proposal"]>; busy: boolean; act: Props["act"];
 }) {
-  const [step, setStep] = useState<"choose" | "override" | "reject">("choose");
+  const [step, setStep] = useState<"choose" | "edit" | "reject">("choose");
   const [note, setNote] = useState("");
-  const amount = dollars(proposal.refund_cents);
-  const approve = (override: boolean) => act(`/proposals/${proposal.id}/approve`, "POST", { override });
+  const [reply, setReply] = useState(proposal.reply);
+  const [amount, setAmount] = useState((proposal.refund_cents / 100).toFixed(2));
+  const [earlier, setEarlier] = useState<boolean | null>(null);
+  const isRefund = proposal.refund_cents > 0;
+  const asks = item.follow_up?.needs_verdict ?? false;
+  const off = busy || (asks && earlier === null);
+  const cents = Math.round(Number(amount) * 100);
+  const validEdit = reply.trim() !== "" && (!isRefund || (cents > 0 && cents <= (item.order?.price_cents ?? 0)));
+
+  const oldAmount = dollars(proposal.refund_cents);
+  const staleAmount = isRefund && cents !== proposal.refund_cents && reply.includes(oldAmount);
+
+  const approve = (edit?: { reply: string; refund_cents: number }) =>
+    act(`/proposals/${proposal.id}/approve`, "POST", { ...edit, earlier_was_right: earlier });
+  const reject = (reason: "agent_mistake" | "business") =>
+    act(`/proposals/${proposal.id}/reject`, "POST", { reason, note, earlier_was_right: earlier });
   const back = <button className="ghost-button" disabled={busy} onClick={() => setStep("choose")}>Cancel</button>;
 
-  if (step === "override") {
+  const verdict = asks && (
+    <div className="judge" role="group" aria-label="Was the earlier reply right?">
+      <p>The agent&apos;s last reply went out automatically{item.follow_up!.refund_cents > 0 && `, with a ${dollars(item.follow_up!.refund_cents)} refund`}. Was it right?</p>
+      <button aria-pressed={earlier === true} disabled={busy} onClick={() => setEarlier(true)}>It was right</button>
+      <button aria-pressed={earlier === false} disabled={busy} onClick={() => setEarlier(false)}>Agent mistake</button>
+    </div>
+  );
+
+  if (step === "edit") {
     return (
       <footer>
-        <p>{amount} is over your {dollars(item.run!.max_refund_cents)} limit. Refund it anyway? The override is recorded.</p>
-        <button className="primary" disabled={busy} onClick={() => approve(true)}>Override and refund {amount}</button>
+        {verdict}
+        {isRefund && (
+          <label>
+            Refund ($), up to {dollars(item.order?.price_cents ?? 0)}
+            <input type="number" min="0.01" step="0.01" value={amount} disabled={busy} onChange={(e) => setAmount(e.target.value)} />
+          </label>
+        )}
+        <label>
+          Reply to customer
+          <textarea rows={10} value={reply} maxLength={20000} autoFocus disabled={busy} onChange={(e) => setReply(e.target.value)} />
+        </label>
+        {staleAmount && <p className="error" role="alert">The reply still says {oldAmount}.</p>}
+        <button className="primary" disabled={off || !validEdit}
+          onClick={() => approve({ reply, refund_cents: isRefund ? cents : 0 })}>
+          {isRefund ? `Approve ${validEdit ? dollars(cents) : "refund"} with changes` : "Approve with changes"}
+        </button>
         {back}
       </footer>
     );
@@ -183,25 +226,25 @@ function Review({ item, proposal, busy, act }: {
   if (step === "reject") {
     return (
       <footer>
+        {verdict}
         <label>
           Note for the agent (optional)
           <input value={note} maxLength={1000} autoFocus disabled={busy} onChange={(e) => setNote(e.target.value)} />
         </label>
-        <button className="danger" disabled={busy}
-          onClick={() => act(`/proposals/${proposal.id}/reject`, "POST", { note })}>
-          Reject and draft a new reply
-        </button>
+        <p className="muted">Why are you rejecting it? A mistake lowers the agent&apos;s score; a business decision doesn&apos;t. Either way it drafts a new reply.</p>
+        <button className="danger" disabled={off} onClick={() => reject("agent_mistake")}>Agent mistake</button>
+        <button disabled={off} onClick={() => reject("business")}>Business decision</button>
         {back}
       </footer>
     );
   }
   return (
     <footer>
-      {isOverLimit(item)
-        ? <button className="primary" disabled={busy} onClick={() => setStep("override")}>Override limit…</button>
-        : <button className="primary" disabled={busy} onClick={() => approve(false)}>
-            {proposal.refund_cents > 0 ? `Approve refund ${amount}` : "Approve reply"}
-          </button>}
+      {verdict}
+      <button className="primary" disabled={off} onClick={() => approve()}>
+        {isRefund ? `Approve refund ${dollars(proposal.refund_cents)}` : "Approve reply"}
+      </button>
+      <button disabled={busy} onClick={() => setStep("edit")}>Edit…</button>
       <button disabled={busy} onClick={() => setStep("reject")}>Reject…</button>
     </footer>
   );

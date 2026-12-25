@@ -1,17 +1,21 @@
 """The agent: Claude picks tools, this file runs and logs them.
 
 There is deliberately no tool that issues a refund or sends a reply. The agent can only
-propose; policy.py decides whether that needs a human, and actions.py carries it out.
+propose. policy.py decides whether that needs a human, checker.py takes a second look, and
+actions.py carries it out.
 """
+import hashlib
 import json
 
 import anthropic
 
-from actions import execute_action
+import trust
+from actions import execute_action, is_redraft
+from checker import check
 from db import connect
 from gmail import GmailError
 from policy import (
-    RuleError, can_auto_approve, check_eligible, check_refund, get_customer_order, policy_text,
+    RuleError, check_eligible, check_refund, get_customer_order, policy_text, why_not_automatic,
 )
 
 MODEL = "claude-opus-5-6"
@@ -27,8 +31,6 @@ ask for the order number, and for the email address used to order if theirs has 
 about an order that isn't theirs.
 - If a refund isn't allowed, or the customer asks about something else, call propose_reply with a clear, kind \
 answer. Say only what you know from the tools; don't invent store policies or promise actions you can't take.
-- If the right amount is over the store's limit, call propose_refund with it anyway. A human decides whether to \
-make an exception, and your reply is sent only if they do.
 
 Depending on the store's settings, a proposal is carried out automatically or held for a human, so make every one \
 correct as it stands.
@@ -60,23 +62,32 @@ def tool(name, description, **fields):
 
 
 ORDER_ID = {"type": "string", "description": "Order ID without the #, for example 1001"}
+REPLY_KIND = {
+    "type": "string", "enum": ["question", "answer", "decline"],
+    "description": "question: you need something from the customer before you can help. decline: you are turning down "
+                   "a refund they asked for. answer: anything else.",
+}
 REPLY = {"type": "string", "description": "The email reply to the customer"}
 
 TOOLS = [
     tool("lookup_order", "Get the details of one of this customer's orders.", order_id=ORDER_ID),
     tool("check_refund_policy",
          "Get the refund policy and whether this order is within its limits.", order_id=ORDER_ID),
-    tool("propose_refund", "Submit a refund and reply. The store's limits decide whether it needs human approval.",
+    tool("propose_refund", "Submit a refund and reply. The store decides whether it needs human approval.",
          order_id=ORDER_ID,
          refund_cents={"type": "integer", "description": "Refund amount in cents"},
          reply=REPLY),
-    tool("propose_reply", "Submit a reply without a refund: a question, an answer or a decline.", reply=REPLY),
+    tool("propose_reply", "Submit a reply without a refund: a question, an answer or a decline.",
+         kind=REPLY_KIND, reply=REPLY),
 ]
 
+# A changed model, prompt or tool is a different agent, which has to earn its own trust.
+AGENT_VERSION = hashlib.sha256(json.dumps([MODEL, SYSTEM_PROMPT, TOOLS]).encode()).hexdigest()[:12]
 
-def get_limits(conn, run_id):
-    """The refund rules this run started with."""
-    return conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+
+def get_window(conn, run_id) -> int:
+    """The refund window this run started with, in days."""
+    return conn.execute("SELECT refund_window_days FROM runs WHERE id = ?", (run_id,)).fetchone()[0]
 
 
 def get_rejected(conn, email_id):
@@ -87,16 +98,15 @@ def get_rejected(conn, email_id):
 
 
 def lookup_order(conn, run_id, email, args):
-    return dict(get_customer_order(conn, args["order_id"], email["from_email"]))
+    return dict(get_customer_order(conn, args["order_id"], email["id"]))
 
 
 def check_refund_policy(conn, run_id, email, args):
-    order = get_customer_order(conn, args["order_id"], email["from_email"])
-    limits = get_limits(conn, run_id)
-    result = {"policy": policy_text(limits), "eligible": True, "price_cents": order["price_cents"],
-              "max_refund_cents": limits["max_refund_cents"]}
+    order = get_customer_order(conn, args["order_id"], email["id"])
+    window = get_window(conn, run_id)
+    result = {"policy": policy_text(window), "eligible": True, "price_cents": order["price_cents"]}
     try:
-        check_eligible(order, limits)
+        check_eligible(order, window)
     except RuleError as e:
         result.update(eligible=False, problem=str(e))
     return result
@@ -105,10 +115,10 @@ def check_refund_policy(conn, run_id, email, args):
 def propose_refund(conn, run_id, email, args):
     # Take the write lock first: two runs must not both propose a refund for one order.
     conn.execute("BEGIN IMMEDIATE")
-    order = get_customer_order(conn, args["order_id"], email["from_email"])
+    order = get_customer_order(conn, args["order_id"], email["id"])
     if get_rejected(conn, email["id"]):
         raise RuleError("A human turned down the refund for this email. Use propose_reply")
-    check_refund(order, args["refund_cents"], get_limits(conn, run_id), override=True)  # a human decides later
+    check_refund(order, args["refund_cents"], get_window(conn, run_id))
     if conn.execute("SELECT 1 FROM proposals WHERE order_id = ? AND status = 'pending'",
                     (order["id"],)).fetchone():
         raise RuleError("A refund for this order is already waiting for approval")
@@ -116,16 +126,16 @@ def propose_refund(conn, run_id, email, args):
 
 
 def propose_reply(conn, run_id, email, args):
-    return save_proposal(conn, run_id, email, args, None, 0)
+    return save_proposal(conn, run_id, email, args, None, 0, args["kind"])
 
 
-def save_proposal(conn, run_id, email, args, order_id, refund_cents):
+def save_proposal(conn, run_id, email, args, order_id, refund_cents, reply_kind=None):
     if not args["reply"].strip():
         raise RuleError("The reply can't be empty")
     proposal_id = conn.execute(
-        "INSERT INTO proposals (run_id, email_id, order_id, refund_cents, reply, reason) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        (run_id, email["id"], order_id, refund_cents, args["reply"], args["reason"]),
+        "INSERT INTO proposals (run_id, email_id, order_id, refund_cents, reply, reason, reply_kind) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (run_id, email["id"], order_id, refund_cents, args["reply"], args["reason"], reply_kind),
     ).lastrowid
     return {"proposal_id": proposal_id, "status": "submitted"}
 
@@ -155,20 +165,26 @@ def run_tool(run_id, email, name, args):
     return result, is_error
 
 
-def describe_email(email: dict) -> str:
+def get_orders(conn, email) -> list[dict]:
+    """The sender's orders, from the same mailbox as the email."""
+    return [dict(row) for row in conn.execute(
+        "SELECT id, item, price_cents, delivered_on, status, refunded_cents FROM orders WHERE customer_email = ? "
+        "AND source = (SELECT source FROM conversations WHERE id = ?)", (email["from_email"], email["conversation_id"]))]
+
+
+def describe_email(email: dict) -> dict:
     """The email as the agent sees it, with earlier messages from the same thread."""
     with connect() as conn:
         earlier = conn.execute(
             "SELECT direction, from_email, body FROM emails WHERE conversation_id = ? AND id < ? ORDER BY id",
             (email["conversation_id"], email["id"])).fetchall()
-        has_orders = conn.execute(
-            "SELECT 1 FROM orders WHERE customer_email = ?", (email["from_email"],)).fetchone() is not None
-    return json.dumps({
+        has_orders = bool(get_orders(conn, email))
+    return {
         "sender_has_orders": has_orders,
         "earlier_messages": [{"from": "us" if m["direction"] == "out" else m["from_email"], "body": m["body"]}
                              for m in earlier],
         "email": {k: email[k] for k in ("from_name", "from_email", "subject", "body")},
-    })
+    }
 
 
 def describe_rejection(email_id: int) -> str:
@@ -187,29 +203,46 @@ def describe_rejection(email_id: int) -> str:
     )
 
 
-def finish(run_id: int, proposal_id: int) -> str:
-    """Carry the proposal out now if the limits allow it, or leave it for a human."""
+def why_hold(conn, email, proposal) -> str | None:
+    """Why a person has to look at this proposal, or None if the agent may act on its own."""
+    if not conn.execute("SELECT running FROM agent_switch").fetchone()["running"]:
+        return "The agent was stopped"
+    if is_redraft(conn, proposal):
+        return "You rejected the first draft"
+    if trust.get_answered(conn, email):
+        return "The customer wrote back after our reply"
+    return why_not_automatic(proposal["refund_cents"], trust.get_score(conn, *trust.get_origin(conn, proposal["id"])))
+
+
+def finish(run_id: int, email: dict, proposal_id: int) -> str:
+    """Carry the proposal out now if the agent may and the second check agrees, or leave it for a person."""
     with connect() as conn:
-        limits = get_limits(conn, run_id)
-        running = conn.execute("SELECT running FROM agent_switch").fetchone()["running"]
         proposal = conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
-        redrafted = get_rejected(conn, proposal["email_id"]) is not None
-    if not running:
-        return "The agent was stopped, so this needs review"
-    if redrafted or not can_auto_approve(proposal["refund_cents"], limits):
-        return "Proposal saved for review"
-    try:
-        execute_action(proposal_id, "auto")
-    except (RuleError, GmailError) as e:
-        return f"Couldn't approve automatically, so it needs review: {e}"
-    return "Approved automatically"
+        held = why_hold(conn, email, proposal)
+        window, orders = get_window(conn, run_id), get_orders(conn, email)
+    if not held:
+        agrees, reason = check(describe_email(email), window, orders, proposal)
+        with connect() as conn:
+            conn.execute("UPDATE proposals SET check_ok = ?, check_reason = ? WHERE id = ?",
+                         (agrees, reason, proposal_id))
+        if agrees:
+            try:
+                execute_action(proposal_id, "auto")
+                return "Approved automatically"
+            except (RuleError, GmailError) as e:
+                held = str(e)
+        else:
+            held = f"The second check disagreed: {reason}"
+    with connect() as conn:
+        conn.execute("UPDATE proposals SET hold_reason = ? WHERE id = ?", (held, proposal_id))
+    return f"Saved for review. {held}"
 
 
 def run_agent(run_id: int, email: dict) -> str:
     """Loop until the agent saves a proposal or stops. Returns a short summary."""
     client = anthropic.Anthropic()
     messages = [{"role": "user", "content":
-                 describe_rejection(email["id"]) + "Customer email:\n" + describe_email(email)}]
+                 describe_rejection(email["id"]) + "Customer email:\n" + json.dumps(describe_email(email))}]
 
     for _ in range(MAX_TURNS):
         response = client.messages.create(
@@ -242,7 +275,7 @@ def run_agent(run_id: int, email: dict) -> str:
                 "is_error": is_error,
             })
         if proposal_id:
-            return finish(run_id, proposal_id)
+            return finish(run_id, email, proposal_id)
         messages.append({"role": "user", "content": tool_results})
 
     raise RuntimeError(f"No proposal after {MAX_TURNS} turns")

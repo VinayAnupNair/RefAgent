@@ -1,16 +1,16 @@
 export const API = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000";
 
-export type Limits = {
-  auto_approve_cents: number;
-  max_refund_cents: number;
-  refund_window_days: number;
-  full_autonomy: boolean;
-};
+export type Mailbox = "demo" | "gmail";
+
+export type Settings = { refund_window_days: number };
+
+/** What a run went by: the refund window, and the limit the agent had earned when it started. */
+export type RunRules = Settings & { auto_approve_cents: number };
 
 export type RunStatus = "queued" | "running" | "completed" | "failed";
 
 export type Order = {
-  id: string; customer_name: string; customer_email: string; item: string;
+  id: string; source: Mailbox; customer_name: string; customer_email: string; item: string;
   price_cents: number; delivered_on: string; status: string; refunded_cents: number;
 };
 
@@ -18,17 +18,33 @@ export type Message = {
   id: number; direction: "in" | "out"; from_name: string; from_email: string; body: string; received_at: string;
 };
 
-export type Email = Message & { subject: string };
+export type Email = Message & { subject: string; source: Mailbox };
 
 export type GmailStatus = {
-  connected: boolean; problem: string | null; support_email: string; can_connect: boolean;
+  enabled: boolean; connected: boolean; problem: string | null; support_email: string; can_connect: boolean;
 };
+
+export type ScoreEvent = {
+  id: number; basis: "decision" | "follow_up" | "reset"; kind: string; points: number; created_at: string;
+  email_id: number | null; subject: string | null; refund_cents: number | null;
+};
+
+/** The agent's score in one mailbox, from GET /trust. */
+export type Trust = {
+  score: number; limit_cents: number; replies_automatic: boolean; reply_score: number; agent_version: string;
+  events: ScoreEvent[];
+};
+
+/** Demo progress, from GET /demo. matched: first proposals that were the expected outcome. */
+export type DemoStatus = { total: number; sent: number; judged: number; matched: number };
 
 /** An email with its latest run and proposal, from GET /emails. */
 export type EmailState = {
   email: Email;
+  // Set when the customer is writing back about a reply we sent.
+  follow_up: { reply: string; refund_cents: number; approved_by: "auto" | "human"; needs_verdict: boolean } | null;
   thread: Message[]; // the conversation's other messages, oldest first
-  run: (Limits & { id: number; status: RunStatus; summary: string | null }) | null;
+  run: (RunRules & { id: number; status: RunStatus; summary: string | null }) | null;
   proposal: {
     id: number;
     refund_cents: number;
@@ -38,7 +54,11 @@ export type EmailState = {
     approved_by: "auto" | "human" | null;
     reply_status: "sending" | "sent" | "failed" | null;
     reply_error: string | null;
-    overridden: number;
+    hold_reason: string | null;
+    check_ok: number | null;
+    check_reason: string | null;
+    original_reply: string | null;
+    original_refund_cents: number | null;
   } | null;
   order: Order | null;
 };
@@ -47,7 +67,7 @@ export type ToolCall = {
   id: number; tool_name: string; reason: string; input: unknown; result: unknown; is_error: number;
 };
 
-export type Run = Limits & {
+export type Run = RunRules & {
   id: number; email_id: number; status: RunStatus; summary: string | null; created_at: string;
   tool_calls: ToolCall[];
 };
@@ -85,22 +105,21 @@ export function daysSince(date: string) {
   );
 }
 
-export const describeRules = (l: Limits) =>
-  `${l.full_autonomy ? "Full autonomy" : `Automatic up to ${dollars(l.auto_approve_cents)}`}, ` +
-  `override above ${dollars(l.max_refund_cents)}, ${l.refund_window_days}-day window`;
+export const describeRules = (r: RunRules) =>
+  `Automatic up to ${shortDollars(r.auto_approve_cents)}, ${r.refund_window_days}-day window`;
 
 export const isOpen = ({ run }: EmailState) => run?.status === "queued" || run?.status === "running";
 
-/** A pending refund above the hard limit, which a person has to override. */
-export const isOverLimit = ({ run, proposal }: EmailState) =>
-  proposal?.status === "pending" && run !== null && proposal.refund_cents > run.max_refund_cents;
+/** Waiting for a person. While its run is still going, the second check is looking at it. */
+export const isPending = (item: EmailState) => item.proposal?.status === "pending" && !isOpen(item);
 
 /** Label and dot colour for an email's place in the queue. */
 export function progress(item: EmailState): [label: string, tone: string] {
   const { run, proposal } = item;
-  if (proposal?.status === "pending") return [isOverLimit(item) ? "Needs approval: over limit" : "Needs approval", "amber"];
+  if (isPending(item)) return [item.follow_up ? "Needs approval: follow-up" : "Needs approval", "amber"];
+  if (proposal?.status === "pending") return ["Second check", "accent"];
   if (proposal?.reply_status === "failed") return ["Reply not sent", "red"];
-  if (proposal?.refund_cents === 0) return ["Replied", "green"];
+  if (proposal?.refund_cents === 0) return [proposal.approved_by === "auto" ? "Auto-replied" : "Replied by you", "green"];
   if (proposal) return [proposal.approved_by === "auto" ? "Auto-refunded" : "Refunded by you", "green"];
   switch (run?.status) {
     case "queued": return ["Queued", "gray"];

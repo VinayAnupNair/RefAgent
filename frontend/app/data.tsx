@@ -8,7 +8,7 @@ export default function Data({ records: { orders, emails } }: { records: Records
       <section className="panel">
         <div className="scroll">
           <h2>Orders</h2>
-          <p className="muted">The store database. Orders are sample data; the emails below are real.</p>
+          <p className="muted">The store database. All orders are made up. Emails marked Demo are too; the agent's answers to them are real.</p>
           <table>
             <thead>
               <tr>
@@ -37,11 +37,12 @@ export default function Data({ records: { orders, emails } }: { records: Records
         <div className="scroll">
           <h2>Emails</h2>
           <table>
-            <thead><tr><th>When</th><th>From</th><th>Subject</th><th>Message</th></tr></thead>
+            <thead><tr><th>When</th><th>Mailbox</th><th>From</th><th>Subject</th><th>Message</th></tr></thead>
             <tbody>
               {emails.map((e) => (
                 <tr key={e.id}>
                   <td className="num">{timeAgo(e.received_at)}</td>
+                  <td className="muted">{capitalize(e.source)}</td>
                   <td className="muted">{e.from_email}</td>
                   <td>{e.subject}</td>
                   <td className="message">{e.body}</td>
